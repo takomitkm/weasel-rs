@@ -45,13 +45,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match mode {
         "server" => {
             server(&endpoint).await;
-            Ok(())
         }
-        "pushserver" => pushserver(&endpoint, num(2)?, num(3)?).await,
-        "rtt" => rtt(&endpoint, num(2)?, num(3)?).await,
-        "bulk" => bulk(&endpoint, num(2)?, num(3)?).await,
-        "pushclient" => pushclient(&endpoint, num(2)?, num(3)?).await,
-        "connect" => connect(&endpoint, num(2)?).await,
+        "pushserver" => pushserver(&endpoint, num(2)?, num(3)?).await?,
+        "rtt" => rtt(&endpoint, num(2)?, num(3)?).await?,
+        "bulk" => bulk(&endpoint, num(2)?, num(3)?).await?,
+        "pushclient" => pushclient(&endpoint, num(2)?, num(3)?).await?,
+        "connect" => connect(&endpoint, num(2)?).await?,
         other => {
             eprintln!("ERR unknown mode {other}");
             std::process::exit(2)

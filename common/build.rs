@@ -170,17 +170,19 @@ fn build_rpc_idl() {
         unsafe { std::env::set_var("PATH", paths) };
     }
 
-    // 每个目标架构需要自己的存根宽度：MIDL /env 决定指针位宽与结构 packing。
-    // 文档 https://learn.microsoft.com/en-us/windows/win32/midl/-env ：
-    //   win32 | ia64 | amd64 | win64，且 **win64 的行为等同 ia64**（历史 Itanium 遗留）。
-    // 2027-01-02 CI 实证：/env win64 生成 target_arch=IA64、整文件包在
-    // `#if defined(_M_IA64)` 里，x64/arm64 的 cl 编出空翻译单元（C4206）、
-    // 0 个符号且不报错——这正是 7 个 unresolved 的根因。64 位一律用 amd64；
-    // ARM64 与 AMD64 的指针/packing 一致，依赖 amd64 存根中的 _M_ARM64 守卫
-    // （由下方架构自检硬校验，不满足就响亮失败，绝不再接受静默空 TU）。
+    // 每个目标架构需要自己的存根宽度。MIDL 帮助文本（`midl /?` 的 /env 段，比
+    // MS Learn 老页完整、后者停留在 win32|ia64|amd64|win64）实际支持：
+    //   win32 | ia64 | x64 | arm32 | arm64
+    // 映射：x86→win32、x86_64→amd64、aarch64→arm64（SDK 8.01 起真生成
+    // target_arch=ARM64 存根，外层守卫 _M_ARM64、自检宏 __RPC_ARM64__；
+    // Chromium/corehost 已量产，见 search target_arch=ARM64）。
+    // 2027-01-02 CI 实证：/env win64 == ia64（文档原话），x64/cl 下整文件被
+    // `#if defined(_M_IA64)` 挖空成 C4206 空 TU、0 符号且不报错——正是 7 个 unresolved 根因。
+    // 文档：https://learn.microsoft.com/en-us/windows/win32/midl/-env
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let stub_env = match target_arch.as_str() {
         "x86" => "win32",
+        "aarch64" => "arm64",
         _ => "amd64",
     };
     let stub_dir = out.join(stub_env);
@@ -212,12 +214,13 @@ fn build_rpc_idl() {
     }
     // 架构硬自检：MIDL 曾静默生成错架构存根（/env win64 == ia64，整文件被
     // `#if defined(_M_IA64)` 覆盖，目标 cl 下编译成空 TU、0 符号且无错误）。
-    // 这里要求生成文件确实包含目标架构的守卫宏，错配立即响亮失败。
-    let arch_guard = match target_arch.as_str() {
-        "x86" => "_M_IX86",
-        // ARM64 走 amd64 存根：要求守卫确实覆盖 _M_ARM64，否则 arm64 又会空 TU。
-        "aarch64" => "_M_ARM64",
-        _ => "_M_AMD64",
+    // 判据取 banner 的 `target_arch=`：64 位必须命中本架构（amd64→AMD64、
+    // arm64→ARM64）；win32 是 MIDL 缺省环境、存根无外层守卫串（早前按 _M_IX86
+    // 判定是假阳性），只要求它不是 IA64 即可。任何目标都拒绝 target_arch=IA64。
+    let want_arch = match target_arch.as_str() {
+        "x86" => None,
+        "aarch64" => Some("ARM64"),
+        _ => Some("AMD64"),
     };
     for generated in ["weasel_rpc_c.c", "weasel_rpc_srv_s.c"] {
         let text =
@@ -229,10 +232,15 @@ fn build_rpc_idl() {
             .unwrap_or("<no banner>")
             .trim()
             .to_owned();
+        let ok = match want_arch {
+            Some(arch) => banner.contains(&format!("target_arch={arch}")),
+            None => !banner.contains("target_arch=IA64"),
+        };
         assert!(
-            text.contains(arch_guard),
-            "MIDL stub {generated} lacks {arch_guard} for target {target_arch} \
-             (silent empty translation unit); MIDL banner: {banner}"
+            ok,
+            "MIDL stub {generated} wrong target_arch for {target_arch} \
+             (want {:?}; silent empty translation unit risk); MIDL banner: {banner}",
+            want_arch
         );
     }
 
@@ -249,11 +257,13 @@ fn build_rpc_idl() {
 
     // 公共编译开关：/W1 + 抑制 MIDL 存根里的良性警告 + UTF-8 源码。
     let common_flags = ["/W1", "/wd4100", "/wd4189", "/wd4267", "/wd4244", "/utf-8"];
-    // rpcndr.h 的平台宏只有 WIN32/WIN64 两族；与 /env 取值（win32|amd64）不同名。
-    let rpc_macro = if stub_env == "win32" {
-        "__RPC_WIN32__"
-    } else {
-        "__RPC_WIN64__"
+    // 存根的平台自检宏随 target_arch 变（不由 /env 字面值决定）：
+    // AMD64→__RPC_WIN64__（外层守卫 _M_AMD64）、ARM64→__RPC_ARM64__（守卫 _M_ARM64）、
+    // IX86→__RPC_WIN32__。实测参照 corehost proxy/arm64 存根的 `#if !defined(__RPC_ARM64__)`。
+    let rpc_macro = match stub_env {
+        "win32" => "__RPC_WIN32__",
+        "arm64" => "__RPC_ARM64__",
+        _ => "__RPC_WIN64__",
     };
 
     // 拆成两个静态库：MIDL 存根（weasel_rpc_stubs）与手写 SEH 适配层（weasel_rpc_shim）。
@@ -267,7 +277,7 @@ fn build_rpc_idl() {
         .file(stub_dir.join("weasel_rpc_srv_s.c"))
         .include(&idl_dir)
         .include(&stub_dir)
-        .define(&rpc_macro, None);
+        .define(rpc_macro, None);
     for flag in common_flags {
         stubs.flag_if_supported(flag);
     }
@@ -284,7 +294,7 @@ fn build_rpc_idl() {
         .file(idl_dir.join("weasel_rpc_server.c"))
         .include(&idl_dir)
         .include(&stub_dir)
-        .define(&rpc_macro, None);
+        .define(rpc_macro, None);
     for flag in common_flags {
         shim.flag_if_supported(flag);
     }
