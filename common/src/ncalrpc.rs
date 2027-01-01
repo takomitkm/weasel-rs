@@ -209,7 +209,7 @@ pub extern "C" fn weasel_rpc_on_client_bytes(server_conn: u64, data: *const u8, 
             // ipc-core 的有界重连/自愈恢复。绝不静默丢帧——那会造成消息序列缺口。
             unsafe { ffi::weasel_rpc_close_conn(server_conn) };
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Disconnected(_)) => {
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
             // 接收端已释放（服务端主动 Drop 该 RpcStream）；关闭连接让对端 reader 收敛。
             unsafe { ffi::weasel_rpc_close_conn(server_conn) };
         }
