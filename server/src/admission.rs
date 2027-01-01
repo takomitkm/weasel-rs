@@ -183,7 +183,7 @@ mod tests {
     #[tokio::test]
     async fn pending_input_reclaims_composition_and_waits_for_reader_slot_release() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let pipe = format!(r"\\.\pipe\weasel-reclaim-{}", std::process::id());
+            let pipe = format!("weasel-reclaim-{}", std::process::id());
             let listener = RpcServer::new(&pipe);
             listener.bind().await.unwrap();
             let old_client = RpcClient::connect(&pipe).await.unwrap();
@@ -216,7 +216,7 @@ mod tests {
     #[tokio::test]
     async fn oldest_idle_connection_is_retired_but_active_peer_is_kept() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let pipe = format!(r"\\.\pipe\weasel-admission-{}", std::process::id());
+            let pipe = format!("weasel-admission-{}", std::process::id());
             let listener = RpcServer::new(&pipe);
             listener.bind().await.unwrap();
             let first = RpcClient::connect(&pipe).await.unwrap();

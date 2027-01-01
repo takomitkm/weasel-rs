@@ -9,7 +9,7 @@ use weasel_common::{
 #[tokio::test]
 async fn full_writer_queue_fails_one_peer_without_blocking_control_connection() {
     tokio::time::timeout(Duration::from_secs(4), async {
-        let name = format!(r"\\.\pipe\weasel-pressure-{}", std::process::id());
+        let name = format!("weasel-pressure-{}", std::process::id());
         let server = RpcServer::new(&name);
         assert!(
             tokio::time::timeout(Duration::from_millis(1), server.accept())

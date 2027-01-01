@@ -1,0 +1,58 @@
+/* weasel_rpc_srv.idl -- 服务端 manager 侧 MIDL 接口（Wsr* 函数名）。
+ *
+ * 与 weasel_rpc.idl 共用同一 uuid(1.0) 与 version(1.0)，因此 wire 层完全兼容，
+ * 只是 interface 名与函数名不同，从而避免「同一二进制里 client stub 与 server
+ * manager 同名」的重复符号问题（weasel-rs 每个进程同时充当客户端与服务端）。
+ * 服务端存根（weasel_rpc_srv_s.c）与手写的 Wsr* manager 在此文件下编译。
+ *
+ * 数据模型（与客户端存根 weasel_rpc.idl 的 Wcl* 一一对应）：
+ * - WsrSend：客户端 -> 服务端字节，manager 交给 Rust 服务端入站通道。
+ * - WsrReceive：服务端 -> 客户端字节；服务端 conn 持有出站队列，长轮询取走。
+ * - WsrOpen：授权 + 登记 endpoint 路由，返回 context handle。
+ * [context_handle] 与 rundown 依据：
+ *   https://learn.microsoft.com/en-us/windows/win32/midl/context-handle
+ *   https://learn.microsoft.com/en-us/windows/win32/rpc/server-context-run-down-routine
+ */
+
+[
+    uuid(c6c8cfcd-6314-42dc-8384-5f3ad3b7e0f2),
+    version(1.0),
+]
+interface WeaselRpcSrv
+{
+    const unsigned long WEASEL_RPC_MAX_FRAME = 1048576;
+
+    typedef [context_handle] void * PWEASEL_CONN;
+    typedef [ref] PWEASEL_CONN * PWEASEL_CONN_REF;
+
+    void WsrOpen(
+        [in] handle_t hBinding,
+        [in, string] wchar_t endpoint[256],
+        [out] PWEASEL_CONN_REF pConn
+        );
+
+    void WsrClose(
+        [in, out] PWEASEL_CONN_REF pConn
+        );
+
+    void WsrSend(
+        [in] PWEASEL_CONN pConn,
+        [in, range(0, WEASEL_RPC_MAX_FRAME)] unsigned long cb,
+        [in, size_is(cb)] unsigned char buf[]
+        );
+
+    void WsrReceive(
+        [in] PWEASEL_CONN pConn,
+        [out, size_is(,*pcb)] unsigned char buf[],
+        [in, out] unsigned long * pcb
+        );
+
+    void WsrQueryServerPid(
+        [in] handle_t hBinding,
+        [out] unsigned long * pid
+        );
+
+    void WsrPing(
+        [in] handle_t hBinding
+        );
+};

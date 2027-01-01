@@ -1,5 +1,6 @@
 fn main() {
     build_identity();
+    build_rpc_idl();
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
     windows_bindgen::builder()
         .output(out.join("bindings.rs"))
@@ -121,6 +122,89 @@ fn main() {
         ])
         .compile_protos(&["proto/input.proto"], &["proto"])
         .expect("input protocol compiles");
+}
+
+fn build_rpc_idl() {
+    // 仅 Windows MSVC 目标有 midl.exe / SEH；非 Windows 宿主交叉检查时跳过。
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+    use std::{path::PathBuf, process::Command};
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let idl_dir = root.join("rpcidl");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
+    for changed in [
+        "weasel_rpc.idl",
+        "weasel_rpc_srv.idl",
+        "weasel_rpc_client.c",
+        "weasel_rpc_server.c",
+        "weasel_rpc_conn.h",
+    ] {
+        println!("cargo:rerun-if-changed={}", idl_dir.join(changed).display());
+    }
+
+    // MIDL 编译器随 Windows SDK 提供；/target NT62 等效 /Oicf /error all /robust /protocol all。
+    // 文档：https://learn.microsoft.com/en-us/windows/win32/rpc/generating-the-stub-files
+    let midl = find_midl().expect("midl.exe (Windows SDK) is required for ncalrpc");
+    for idl in ["weasel_rpc.idl", "weasel_rpc_srv.idl"] {
+        let status = Command::new(&midl)
+            .args(["/nologo", "/target", "NT62", "/notlb", "/out"])
+            .arg(&out)
+            .arg(idl_dir.join(idl))
+            .status()
+            .expect("failed to launch midl.exe");
+        assert!(status.success(), "midl.exe failed for {idl}: {status}");
+    }
+    // 客户端存根来自 weasel_rpc.idl；服务端存根来自 weasel_rpc_srv.idl（同 uuid/version，
+    // 不同 interface 名以避免 client stub 与 server manager 符号冲突）。
+    for generated in [
+        "weasel_rpc.h",
+        "weasel_rpc_c.c",
+        "weasel_rpc_srv.h",
+        "weasel_rpc_srv_s.c",
+    ] {
+        assert!(
+            out.join(generated).exists(),
+            "MIDL did not emit {generated}"
+        );
+    }
+
+    // MIDL 生成的 C 存根与 SEH 适配层由 cc 编译；rpcrt4 由系统提供。
+    cc::Build::new()
+        .file(out.join("weasel_rpc_c.c"))
+        .file(out.join("weasel_rpc_srv_s.c"))
+        .file(idl_dir.join("weasel_rpc_client.c"))
+        .file(idl_dir.join("weasel_rpc_server.c"))
+        .include(&idl_dir)
+        .include(&out)
+        .flag_if_supported("/W1")
+        .flag_if_supported("/wd4100")
+        .flag_if_supported("/wd4189")
+        .flag_if_supported("/wd4267")
+        .flag_if_supported("/wd4244")
+        .flag_if_supported("/utf-8")
+        .compile("weasel_rpc");
+    println!("cargo:rustc-link-lib=rpcrt4");
+}
+
+fn find_midl() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("MIDL") {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    // 选择版本号最高的含 x64\midl.exe 的 SDK 版本。
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&kits)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join("x64").join("midl.exe"))
+        .filter(|path| path.is_file())
+        .collect();
+    found.sort();
+    found.pop()
 }
 
 fn build_identity() {

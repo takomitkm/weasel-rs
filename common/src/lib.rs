@@ -12,6 +12,8 @@ pub mod input;
 pub mod logging;
 pub mod message;
 #[cfg(windows)]
+pub mod ncalrpc;
+#[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]
 pub mod process;

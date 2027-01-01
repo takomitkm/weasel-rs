@@ -352,7 +352,7 @@ fn reconnecting_does_not_change_results() {
     let (base, user) = deploy("translator/enable_user_dict: false");
     let runtime = tokio::runtime::Runtime::new().expect("可以启动");
     let (worker, hub) = start(base.clone(), user);
-    let pipe_name = format!(r"\\.\pipe\weasel-input-test-{}", std::process::id());
+    let pipe_name = format!("weasel-input-test-{}", std::process::id());
     runtime.spawn(listen(pipe_name.clone(), hub, worker.ready.clone()));
     while !worker.ready.load(std::sync::atomic::Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(1));

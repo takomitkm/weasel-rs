@@ -85,7 +85,7 @@ async fn work_for(hub: &Hub, connection: Connection) {
 fn run(name: &str, open: usize, test: impl AsyncFn(&str, &Hub)) {
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-        let name = format!(r"\\.\pipe\weasel-listener-{name}-{}", std::process::id());
+        let name = format!("weasel-listener-{name}-{}", std::process::id());
         let limits = Limits { open, pending: 2 };
         let hub = Arc::new(Hub::with_limits(RendererPublisher::channel().0, limits));
         let ready = Arc::new(AtomicBool::new(true));

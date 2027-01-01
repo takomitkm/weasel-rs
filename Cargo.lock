@@ -6383,6 +6383,7 @@ dependencies = [
 name = "weasel-common"
 version = "0.1.10"
 dependencies = [
+ "cc",
  "proptest",
  "prost",
  "prost-build",

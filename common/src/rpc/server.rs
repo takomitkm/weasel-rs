@@ -1,17 +1,14 @@
-//! Windows 命名管道 RPC 服务端原语。
+//! Windows RPC Runtime (`ncalrpc`) 服务端原语。
 //!
-//! [`RpcServer`] 持有监听端点和预创建的下一个管道实例；[`RpcConnection`] 表示已接入的对端，
+//! [`RpcServer`] 持有 ncalrpc 监听端点；[`RpcConnection`] 表示已接入的对端，
 //! 由独立读写任务处理数据帧。对端角色及允许的消息由协议字段约束，但角色字段由对端自报，
-//! 不构成身份认证；实际访问控制由管道安全描述符提供。
+//! 不构成身份认证；实际访问控制由 RPC 安全回调与 Open manager 的 SID 白名单提供。
 
-use tokio::{
-    net::windows::named_pipe::NamedPipeServer,
-    sync::{Mutex, mpsc, oneshot, watch},
-};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::{
     message::{Envelope, PeerRole},
-    pipe::{PipeAccess, PipeListener},
+    ncalrpc::{PipeListener, RpcStream},
 };
 
 use super::{RpcError, limits::runtime};
@@ -21,10 +18,10 @@ mod policy;
 
 use connection::Outgoing;
 
-/// 持有 Windows 命名管道监听端点，并缓存一个待连接实例。
+/// 持有 ncalrpc 监听端点。
 ///
-/// 每个已接入客户端占用一个独立管道实例。`accept` 返回连接前会先创建下一个实例，
-/// 以便监听端点持续可用。取消正在等待的 `accept` 不会丢弃缓存实例或其上正在连接的客户端。
+/// 端点由 `RpcServerUseProtseqEpW` 注册，首个注册者独占（`RPC_S_DUPLICATE_ENDPOINT`）。
+/// 取消正在等待的 `accept` 不会丢弃已由 `Open` 回调登记的客户端连接。
 ///
 /// 监听器本身不提供身份认证；使用 [`RpcServer::with_role`] 可严格限制协议角色，
 /// 而 [`RpcServer::new`] 为兼容现有调用方还允许未指定角色。
@@ -37,7 +34,7 @@ pub struct RpcServer {
 
 /// 一个已连接的双向 RPC 通道。
 ///
-/// 连接接管已连接的管道句柄，并启动后台读写任务。接收队列和发送队列各有固定容量；
+/// 连接接管已连接的 ncalrpc 字节流，并启动后台读写任务。接收队列和发送队列各有固定容量；
 /// 丢弃此值会关闭通道并中止其后台任务。
 pub struct RpcConnection {
     client_executable: Option<String>,
@@ -72,15 +69,11 @@ impl RpcServer {
     /// 创建指定协议角色的严格监听器。
     ///
     /// 角色决定可接受的对端角色和消息种类，但角色由对端在握手中自报，不能用于认证。
-    /// 服务端角色使用供沙箱 TIP 使用的输入管道 ACL；其他角色使用当前登录身份的私有管道 ACL。
-    /// 此构造器拒绝未指定角色的对端。管道实例仅在监听器内部延迟创建；创建失败会在
-    /// [`Self::bind`] 或 [`Self::accept`] 时作为 [`RpcError`] 返回。
+    /// 服务端角色允许 AppContainer / 低完整性宿主中的 TIP 接入（对应原输入管道 ACL）；
+    /// 其他角色仅当前登录身份接入。此构造器拒绝未指定角色的对端。
+    /// 端点注册失败会在 [`Self::bind`] 或 [`Self::accept`] 时作为 [`RpcError`] 返回。
     pub fn with_role(pipe_name: impl Into<String>, role: PeerRole) -> Self {
-        let access = if role == PeerRole::Server {
-            PipeAccess::Input
-        } else {
-            PipeAccess::Logon
-        };
+        let allow_app_container = role == PeerRole::Server;
         Self {
             role,
             allow_unspecified_peer: false,
@@ -90,7 +83,7 @@ impl RpcServer {
                 .as_nanos() as u64
                 ^ u64::from(std::process::id()))
             .max(1),
-            listener: PipeListener::new(pipe_name, access),
+            listener: PipeListener::new(pipe_name, allow_app_container),
         }
     }
 
@@ -107,32 +100,32 @@ impl RpcServer {
     /// 正在连接的实例。连接建立后，会先创建后续实例再返回；任一管道创建、连接或安全描述符
     /// 操作失败均返回 [`RpcError`]。返回的连接拥有已连接管道，并启动收发任务。
     pub async fn accept(&self) -> Result<RpcConnection, RpcError> {
-        let pipe = self.listener.accept().await?;
-        Ok(RpcConnection::from_pipe(
-            pipe,
+        let stream = self.listener.accept().await?;
+        Ok(RpcConnection::from_stream(
+            stream,
             self.instance_id,
             self.role,
             self.allow_unspecified_peer,
         ))
     }
 
-    /// 预先创建首个管道实例，但不等待客户端连接。
+    /// 预先注册 ncalrpc 端点，但不等待客户端连接。
     ///
-    /// 可在启动客户端前调用；重复调用在实例已创建时不产生额外实例。管道或安全描述符
-    /// 创建失败时返回 [`RpcError`]。
+    /// 可在启动客户端前调用；重复调用幂等。端点冲突（`RPC_S_DUPLICATE_ENDPOINT`）
+    /// 返回 [`RpcError`]。
     pub async fn bind(&self) -> Result<(), RpcError> {
-        Ok(self.listener.bind().await?)
+        Ok(self.listener.bind()?)
     }
 }
 
 impl RpcConnection {
-    fn from_pipe(
-        pipe: NamedPipeServer,
+    fn from_stream(
+        stream: RpcStream,
         instance_id: u64,
         role: PeerRole,
         allow_unspecified_peer: bool,
     ) -> Self {
-        let connection = connection::spawn(pipe, instance_id, role, allow_unspecified_peer);
+        let connection = connection::spawn(stream, instance_id, role, allow_unspecified_peer);
         Self {
             client_executable: connection.client_executable,
             activity: connection.activity,

@@ -646,10 +646,7 @@ mod control_tests {
                 .try_send(Work::Renderer(Default::default()))
                 .is_err()
         );
-        let name = format!(
-            r"\\.\pipe\weasel-server-control-test-{}",
-            std::process::id()
-        );
+        let name = format!("weasel-rs-server-control-test-{}", std::process::id());
         let server = RpcServer::new(&name);
         let client = async {
             loop {

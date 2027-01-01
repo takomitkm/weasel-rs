@@ -6,7 +6,7 @@ use weasel_common::rpc::{RpcClient, RpcServer};
 #[tokio::test]
 async fn stale_eviction_waits_for_request_and_reply_then_notifies_disconnect() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let pipe = format!(r"\\.\pipe\weasel-eviction-{}", std::process::id());
+        let pipe = format!("weasel-eviction-{}", std::process::id());
         let server = RpcServer::new(&pipe);
         server.bind().await.unwrap();
         let client = RpcClient::connect(&pipe).await.unwrap();

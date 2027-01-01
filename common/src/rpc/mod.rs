@@ -1,7 +1,9 @@
-//! 基于 Windows 命名管道的双向 RPC。
+//! 基于 Windows RPC Runtime (`ncalrpc`) 的双向字节流 RPC。
 //!
 //! 模块提供客户端与服务端连接、协议错误类型，以及按长度前缀传输编码信封的数据帧辅助函数。
-//! 管道访问控制由 Windows 安全描述符负责；协议角色只约束握手后的消息类型，不用于认证。
+//! 传输层已由 Named Pipe 迁至 `ncalrpc`（见 `crate::ncalrpc` 的微软文档索引）；
+//! 访问控制由 RPC 安全回调 + Open manager 中的 SID 白名单负责，
+//! 协议角色只约束握手后的消息类型，不用于认证。
 
 mod activity;
 pub use activity::{RequestLease, RetireCandidate};
@@ -28,7 +30,7 @@ pub fn default_pipe_name() -> String {
 ///
 /// 返回新分配的字符串；运行时身份不可用时以 [`std::io::Error`] 返回错误，不会使用共享名称。
 pub fn try_default_pipe_name() -> std::io::Result<String> {
-    crate::windows_security::RuntimeIdentity::current()?.pipe_name("server")
+    crate::ncalrpc::endpoint_name("server")
 }
 
 /// 返回当前用户登录会话中服务端与渲染器共用的管道名。
@@ -42,14 +44,14 @@ pub fn default_renderer_pipe_name() -> String {
 ///
 /// 返回新分配的字符串；身份或管道名构造失败时以 [`std::io::Error`] 返回。
 pub fn try_default_renderer_pipe_name() -> std::io::Result<String> {
-    crate::windows_security::RuntimeIdentity::current()?.pipe_name("renderer")
+    crate::ncalrpc::endpoint_name("renderer")
 }
 
 /// 尝试返回当前用户登录会话中各组件共用的 Broker 管道名。
 ///
 /// 返回新分配的字符串；身份或管道名构造失败时以 [`std::io::Error`] 返回。
 pub fn try_default_broker_pipe_name() -> std::io::Result<String> {
-    crate::windows_security::RuntimeIdentity::current()?.pipe_name("broker")
+    crate::ncalrpc::endpoint_name("broker")
 }
 
 /// RPC 操作可能产生的传输、编解码、协议及远端业务错误。

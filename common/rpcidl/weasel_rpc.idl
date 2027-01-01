@@ -1,0 +1,68 @@
+/* weasel_rpc.idl -- 客户端存根侧 MIDL 接口（Wcl* 函数名）。
+ *
+ * 为什么拆成两份 IDL（本文件 = 客户端存根；weasel_rpc_srv.idl = 服务端 manager）：
+ * weasel-rs 每个进程同时是 RPC 客户端与服务端（server 进程对外提供服务端接口，
+ * 同时对 broker / renderer 发起客户端调用）。MIDL 对同一接口的 client stub 函数与
+ * 你手写的 server manager 使用完全相同的函数名（interface_Function），因此把
+ * weasel_rpc_c.c 与 weasel_rpc_s.c 链进同一个二进制会产生重复符号。
+ * 解决办法：两份内容等价的 IDL，共用同一个 uuid 与 version（保证 wire 兼容），
+ * 但用不同的 interface 名与函数名，从而让客户端存根符号（Wcl*）与服务端 manager
+ * 符号（Wsr*）互不冲突。函数名不上线（wire 只认 uuid/version/opnum/参数类型），
+ * 因此两端仍可互通。
+ *
+ * 构建（Windows，MSVC + Windows SDK）：
+ *   midl /nologo /target NT62 /notlb /out <outdir> weasel_rpc.idl
+ * 生成 weasel_rpc.h / weasel_rpc_c.c（客户端存根）。服务端存根由 weasel_rpc_srv.idl 生成。
+ * /target NT62 等效 /Oicf /error all /robust /protocol all。
+ * 文档：https://learn.microsoft.com/en-us/windows/win32/rpc/generating-the-stub-files
+ *       https://learn.microsoft.com/en-us/windows/win32/midl/ncalrpc
+ *       https://learn.microsoft.com/en-us/windows/win32/midl/endpoint
+ */
+
+[
+    uuid(c6c8cfcd-6314-42dc-8384-5f3ad3b7e0f2),
+    version(1.0),
+]
+interface WeaselRpc
+{
+    /* 与 common/src/data_frame.rs 的 MAX_FRAME_SIZE 保持一致（1 MiB）。 */
+    const unsigned long WEASEL_RPC_MAX_FRAME = 1048576;
+
+    /* [context_handle] 的 type-definition 形态会隐式声明 PWEASEL_CONN_rundown，
+     * 服务端必须实现；命名规则 = 类型名 + "_rundown"。
+     * 文档：https://learn.microsoft.com/en-us/windows/win32/midl/context-handle
+     *       https://learn.microsoft.com/en-us/windows/win32/rpc/server-context-run-down-routine */
+    typedef [context_handle] void * PWEASEL_CONN;
+    typedef [ref] PWEASEL_CONN * PWEASEL_CONN_REF;
+
+    void WclOpen(
+        [in] handle_t hBinding,
+        [in, string] wchar_t endpoint[256],
+        [out] PWEASEL_CONN_REF pConn
+        );
+
+    void WclClose(
+        [in, out] PWEASEL_CONN_REF pConn
+        );
+
+    void WclSend(
+        [in] PWEASEL_CONN pConn,
+        [in, range(0, WEASEL_RPC_MAX_FRAME)] unsigned long cb,
+        [in, size_is(cb)] unsigned char buf[]
+        );
+
+    void WclReceive(
+        [in] PWEASEL_CONN pConn,
+        [out, size_is(,*pcb)] unsigned char buf[],
+        [in, out] unsigned long * pcb
+        );
+
+    void WclQueryServerPid(
+        [in] handle_t hBinding,
+        [out] unsigned long * pid
+        );
+
+    void WclPing(
+        [in] handle_t hBinding
+        );
+};

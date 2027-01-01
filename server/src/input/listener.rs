@@ -12,7 +12,6 @@ use std::{
 use prost::Message;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::windows::named_pipe::NamedPipeServer,
     sync::mpsc,
     task::JoinSet,
     time::{Instant, MissedTickBehavior, interval_at, timeout, timeout_at},
@@ -24,7 +23,7 @@ use weasel_common::{
         proto::{ClientFrame, Policy, ServerFrame, rejected::Reason},
         rejected,
     },
-    pipe::{PipeAccess, PipeListener, client_executable},
+    ncalrpc::{PipeListener, RpcStream},
 };
 use weasel_ipc_core::server::BUSY_INTERVAL;
 
@@ -41,7 +40,7 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// 持续监听并接受 TIP 的 Named Pipe 连接。在引擎尚未就绪（`ready` 为 `false`）前会拒绝接入，由 TIP 稍后重试。
 pub(crate) async fn listen(pipe_name: String, hub: Arc<Hub>, ready: Arc<AtomicBool>) {
-    let listener = PipeListener::new(pipe_name, PipeAccess::Input);
+    let listener = PipeListener::new(pipe_name, true);
     let mut connections = JoinSet::new();
     let mut connection = Connection::FIRST;
     loop {
@@ -63,21 +62,21 @@ pub(crate) async fn listen(pipe_name: String, hub: Arc<Hub>, ready: Arc<AtomicBo
     }
 }
 
-async fn accept(listener: &PipeListener, hub: &Hub) -> io::Result<NamedPipeServer> {
+async fn accept(listener: &PipeListener, hub: &Hub) -> io::Result<RpcStream> {
     hub.wait_for_room().await;
     listener.accept().await
 }
 
 async fn serve(
-    pipe: NamedPipeServer,
+    stream: RpcStream,
     connection: Connection,
-    // `_slot` 作为函数参数在函数体内的 `reader`/`writer` 释放之后才析构，确保管道关闭后再归还连接槽位
+    // `_slot` 作为函数参数在函数体内的 `reader`/`writer` 释放之后才析构，确保连接关闭后再归还连接槽位
     _slot: Slot,
     hub: Arc<Hub>,
     ready: Arc<AtomicBool>,
 ) {
-    let executable = client_executable(&pipe);
-    let (mut reader, mut writer) = tokio::io::split(pipe);
+    let executable = stream.client_executable();
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
     let Ok(Ok(Some(attach))) = timeout(ATTACH_TIMEOUT, read(&mut reader)).await else {
         return;

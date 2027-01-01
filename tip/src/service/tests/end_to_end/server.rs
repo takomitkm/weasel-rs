@@ -80,7 +80,7 @@ impl Server {
     pub fn start() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let pipe_name = format!(r"\\.\pipe\weasel-tip-test-{}-{id}", std::process::id());
+        let pipe_name = format!("weasel-tip-test-{}-{id}", std::process::id());
         let control = Arc::<Control>::default();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

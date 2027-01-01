@@ -1,14 +1,16 @@
-//! 单条服务端连接的 Named Pipe 收发任务。
+//! 单条服务端连接的 ncalrpc 收发任务。
 
 use std::sync::Arc;
 
 use tokio::{
     io::{ReadHalf, WriteHalf},
-    net::windows::named_pipe::NamedPipeServer,
     sync::{mpsc, oneshot, watch},
 };
 
-use crate::message::{Envelope, PeerRole};
+use crate::{
+    message::{Envelope, PeerRole},
+    ncalrpc::RpcStream,
+};
 
 use super::{
     super::{RpcError, codec, limits::runtime, read_frame, write_frame},
@@ -29,15 +31,15 @@ pub(super) struct ConnectionParts {
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-/// 接管已连接管道，并为每个方向各启动一个任务。
+/// 接管已连接的 ncalrpc 字节流，并为每个方向各启动一个任务。
 pub(super) fn spawn(
-    pipe: NamedPipeServer,
+    stream: RpcStream,
     instance_id: u64,
     role: PeerRole,
     allow_unspecified_peer: bool,
 ) -> ConnectionParts {
-    let client_executable = crate::pipe::client_executable(&pipe);
-    let (reader, writer) = tokio::io::split(pipe);
+    let client_executable = stream.client_executable();
+    let (reader, writer) = tokio::io::split(stream);
     let (incoming_tx, incoming) = mpsc::channel(runtime::SERVER_INCOMING_CAPACITY);
     let (outgoing, outgoing_rx) = mpsc::channel::<Outgoing>(runtime::SERVER_OUTGOING_CAPACITY);
     let (closed, reader_closed) = watch::channel(false);
@@ -75,7 +77,7 @@ pub(super) fn spawn(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_reader(
-    mut reader: ReadHalf<NamedPipeServer>,
+    mut reader: ReadHalf<RpcStream>,
     local_role: PeerRole,
     allow_unspecified_peer: bool,
     incoming: mpsc::Sender<Result<Envelope, RpcError>>,
@@ -121,7 +123,7 @@ async fn run_reader(
 }
 
 async fn run_writer(
-    mut writer: WriteHalf<NamedPipeServer>,
+    mut writer: WriteHalf<RpcStream>,
     role: PeerRole,
     instance_id: u64,
     mut outgoing: mpsc::Receiver<Outgoing>,

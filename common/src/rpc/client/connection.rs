@@ -4,11 +4,13 @@ use std::sync::{Arc, Mutex};
 
 use tokio::{
     io::{ReadHalf, WriteHalf},
-    net::windows::named_pipe::NamedPipeClient,
     sync::{broadcast, mpsc, watch},
 };
 
-use crate::message::{Envelope, PeerRole};
+use crate::{
+    message::{Envelope, PeerRole},
+    ncalrpc::RpcStream,
+};
 
 use super::{
     super::{
@@ -48,13 +50,13 @@ impl Drop for ClientTasks {
     }
 }
 
-/// 接管一条已连接管道并启动 reader/writer；所有出口共享同一个关闭信号。
+/// 接管一条已连接的 ncalrpc 字节流并启动 reader/writer；所有出口共享同一个关闭信号。
 pub(super) fn spawn(
-    pipe: NamedPipeClient,
+    stream: RpcStream,
     role: PeerRole,
     pending: PendingRequests,
 ) -> ClientConnection {
-    let (reader, writer) = tokio::io::split(pipe);
+    let (reader, writer) = tokio::io::split(stream);
     let (outbound, outbound_rx) = mpsc::channel(runtime::CLIENT_OUTBOUND_CAPACITY);
     let (closed, writer_closed) = watch::channel(false);
     let reader_closed = closed.subscribe();
@@ -85,7 +87,7 @@ pub(super) fn spawn(
 }
 
 async fn run_writer(
-    mut writer: WriteHalf<NamedPipeClient>,
+    mut writer: WriteHalf<RpcStream>,
     role: PeerRole,
     mut outbound: mpsc::Receiver<Envelope>,
     mut closed: watch::Receiver<bool>,
@@ -120,7 +122,7 @@ async fn run_writer(
 }
 
 async fn run_reader(
-    mut reader: ReadHalf<NamedPipeClient>,
+    mut reader: ReadHalf<RpcStream>,
     mut closed: watch::Receiver<bool>,
     pending: PendingRequests,
     close_signal: watch::Sender<bool>,

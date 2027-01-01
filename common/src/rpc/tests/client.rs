@@ -4,7 +4,7 @@ use std::time::Duration;
 #[tokio::test]
 async fn cancelled_requests_remove_pending_and_last_clone_drop_closes_pipe() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let name = format!(r"\\.\pipe\weasel-cancel-pending-{}", std::process::id());
+        let name = format!("weasel-cancel-pending-{}", std::process::id());
         let server = super::super::RpcServer::new(&name);
         assert!(
             tokio::time::timeout(Duration::from_millis(1), server.accept())

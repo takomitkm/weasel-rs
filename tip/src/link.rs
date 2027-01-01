@@ -17,7 +17,6 @@ use std::{
 use prost::Message;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::windows::named_pipe::ClientOptions,
     sync::{mpsc, watch},
     time::timeout,
 };
@@ -345,15 +344,15 @@ impl Worker {
     }
 
     async fn connect_once(&mut self) -> Result<Ended, Stopped> {
-        let pipe = match ClientOptions::new().open(&self.pipe_name) {
-            Ok(pipe) => pipe,
+        let stream = match weasel_common::ncalrpc::RpcStream::connect(&self.pipe_name) {
+            Ok(stream) => stream,
             Err(error) => {
-                report("pipe-connect", Some(&self.pipe_name), error);
+                report("ncalrpc-connect", Some(&self.pipe_name), error);
                 self.inbox.deliver(Delivery::Unavailable).await?;
                 return Ok(Ended::BeforeAttached);
             }
         };
-        let (mut reader, mut writer) = tokio::io::split(pipe);
+        let (mut reader, mut writer) = tokio::io::split(stream);
         let (frames, mut queued) = mpsc::channel(QUEUE_CAPACITY);
         let (layout, mut layouts) = watch::channel(None);
         self.inbox
@@ -442,17 +441,14 @@ async fn send(
 
 #[cfg(test)]
 mod tests {
-    use tokio::{
-        net::windows::named_pipe::NamedPipeServer,
-        runtime::{Builder, Runtime},
-    };
+    use tokio::runtime::{Builder, Runtime};
     use weasel_common::{
         input::{
             candidate_action, detach,
             proto::{CandidateAction, client_frame::Body, rejected::Reason},
             rejected,
         },
-        pipe::{PipeAccess, PipeListener},
+        ncalrpc::{PipeListener, RpcStream},
     };
 
     use super::*;
@@ -478,9 +474,9 @@ mod tests {
 
     impl Server {
         fn new(name: &str) -> Self {
-            let name = format!(r"\\.\pipe\weasel-link-{name}-{}", std::process::id());
+            let endpoint = format!("weasel-rs-link-{name}-{}", std::process::id());
             let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-            let listener = PipeListener::new(name, PipeAccess::Input);
+            let listener = PipeListener::new(endpoint, true);
             runtime.block_on(listener.bind()).unwrap();
             Self { runtime, listener }
         }
@@ -491,23 +487,23 @@ mod tests {
             link
         }
 
-        fn accept(&self) -> NamedPipeServer {
+        fn accept(&mut self) -> RpcStream {
             self.runtime
                 .block_on(async { timeout(LIMIT, self.listener.accept()).await })
                 .unwrap()
                 .unwrap()
         }
 
-        fn send(&self, pipe: &mut NamedPipeServer, frame: &ServerFrame) {
+        fn send(&self, stream: &mut RpcStream, frame: &ServerFrame) {
             self.runtime
-                .block_on(data_frame::write(pipe, frame))
+                .block_on(data_frame::write(stream, frame))
                 .unwrap();
         }
 
-        fn receive(&self, pipe: &mut NamedPipeServer) -> Option<ClientFrame> {
+        fn receive(&self, stream: &mut RpcStream) -> Option<ClientFrame> {
             let bytes = self
                 .runtime
-                .block_on(async { timeout(LIMIT, data_frame::read(pipe)).await })
+                .block_on(async { timeout(LIMIT, data_frame::read(stream)).await })
                 .expect("读取超时")
                 .ok()??;
             Some(ClientFrame::decode(bytes.as_slice()).unwrap())
@@ -516,7 +512,7 @@ mod tests {
 
     #[test]
     fn connects_only_when_wanted_and_reconnects() {
-        let server = Server::new("reconnect");
+        let mut server = Server::new("reconnect");
         let mut link = server.link();
         assert!(!link.inbox().wait_until(Instant::now() + MIN_RETRY_DELAY));
 
@@ -537,7 +533,7 @@ mod tests {
 
     #[test]
     fn a_rejected_connection_is_replaced_even_if_the_server_keeps_it_open() {
-        let server = Server::new("rejected");
+        let mut server = Server::new("rejected");
         let mut link = server.link();
         link.set_wanted(true);
         let mut kept = server.accept();
@@ -550,7 +546,7 @@ mod tests {
 
     #[test]
     fn a_replaced_connection_is_closed_and_its_messages_are_ignored() {
-        let server = Server::new("replace");
+        let mut server = Server::new("replace");
         let mut link = server.link();
         link.set_wanted(true);
         let mut stalled = server.accept();
@@ -565,7 +561,7 @@ mod tests {
 
     #[test]
     fn queued_messages_are_sent_before_stopping() {
-        let server = Server::new("stop");
+        let mut server = Server::new("stop");
         let mut link = server.link();
         link.set_wanted(true);
         let mut pipe = server.accept();
@@ -579,7 +575,7 @@ mod tests {
 
     #[test]
     fn a_connection_delivered_too_late_does_not_keep_the_thread_alive() {
-        let server = Server::new("late");
+        let mut server = Server::new("late");
         let link = server.link();
         link.set_wanted(true);
         let mut pipe = server.accept();
@@ -594,7 +590,7 @@ mod tests {
     #[test]
     fn a_host_that_stops_reading_neither_loses_messages_nor_grows_the_queue() {
         const SENT: usize = 3 * QUEUE_CAPACITY;
-        let server = Server::new("slow");
+        let mut server = Server::new("slow");
         let mut link = server.link();
         link.set_wanted(true);
         let mut pipe = server.accept();

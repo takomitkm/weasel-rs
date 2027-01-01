@@ -1,11 +1,8 @@
-//! 与业务消息无关的 Named Pipe 双向 RPC 客户端。
+//! 与业务消息无关的 ncalrpc 双向 RPC 客户端。
 
 use std::sync::Arc;
 
-use tokio::{
-    net::windows::named_pipe::ClientOptions,
-    sync::{broadcast, mpsc, watch},
-};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::message::{Envelope, envelope::Payload};
 
@@ -47,14 +44,18 @@ impl RpcClient {
     pub fn server_pid(&self) -> u32 {
         self.server_pid
     }
-    /// 连接指定的 Named Pipe，并启动后台读写任务。
+    /// 连接指定的 ncalrpc endpoint，并启动后台读写任务。
     ///
     /// 以未指定的本端角色完成握手；需要声明角色时使用 [`Self::connect_as`]。
     pub async fn connect(pipe_name: impl AsRef<str>) -> Result<Self, RpcError> {
         Self::connect_as(pipe_name, crate::message::PeerRole::Unspecified).await
     }
 
-    /// 在总超时期限内连接，并仅对管道实例暂时繁忙的错误重试。
+    /// 在总超时期限内连接，并仅对端点暂时不可用的错误重试。
+    ///
+    /// TODO(RPC-GAP: no ERROR_PIPE_BUSY): ncalrpc 无 Named Pipe 的 ERROR_PIPE_BUSY，
+    /// 端点未就绪时返回 RPC_S_SERVER_UNAVAILABLE / RPC_S_UNKNOWN_IF；
+    /// 此处按短退避重试，与旧行为等价但错误码不同。
     ///
     /// 超时只覆盖连接尝试；后续 RPC 请求应由调用方纳入自己的操作期限。
     pub async fn connect_as_with_timeout(
@@ -66,8 +67,10 @@ impl RpcClient {
             loop {
                 match Self::connect_as(pipe_name.as_ref(), role).await {
                     Err(RpcError::Io(error))
-                        if error.raw_os_error()
-                            == Some(crate::bindings::ERROR_PIPE_BUSY as i32) =>
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(1722) | Some(1723) | Some(1753) | Some(5)
+                        ) =>
                     {
                         tokio::time::sleep(runtime::CONNECT_RETRY_DELAY).await;
                     }
@@ -79,25 +82,17 @@ impl RpcClient {
         .map_err(|_| RpcError::Timeout)?
     }
 
-    /// 以指定的本端协议角色连接 Named Pipe，并启动后台读写任务。
+    /// 以指定的本端协议角色连接 ncalrpc endpoint，并启动后台读写任务。
     pub async fn connect_as(
         pipe_name: impl AsRef<str>,
         role: crate::message::PeerRole,
     ) -> Result<Self, RpcError> {
-        let pipe = ClientOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe_name.as_ref())?;
-        use std::os::windows::io::AsRawHandle;
-        let mut server_pid = 0;
-        unsafe {
-            let _ = crate::bindings::GetNamedPipeServerProcessId(
-                crate::bindings::HANDLE(pipe.as_raw_handle()),
-                &mut server_pid,
-            );
-        }
+        // MIDL Open 时服务端经 QueryServerPid 自报 PID；该值用于与 spawn 出的子进程
+        // PID 对照（broker 的所有权验证），属于弱校验，强身份仍由 owner-token 提供。
+        let stream = crate::ncalrpc::RpcStream::connect(pipe_name.as_ref())?;
+        let server_pid = stream.server_pid();
         let pending = PendingRequests::default();
-        let connection = connection::spawn(pipe, role, pending.clone());
+        let connection = connection::spawn(stream, role, pending.clone());
 
         Ok(Self {
             server_pid,

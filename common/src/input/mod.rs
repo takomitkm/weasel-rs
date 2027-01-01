@@ -32,9 +32,9 @@ pub type ToServer = core::ToServer<SessionId, Action, Mode>;
 pub type ToTip = core::ToTip<SessionId, Output, Composition, Mode>;
 pub type Snapshot = core::Snapshot<SessionId, Composition, Mode>;
 
-/// 返回 v2 输入协议使用的独立 Named Pipe 名称；旧版 TIP 仍连接 [`crate::rpc::default_pipe_name`]。
+/// 返回 v2 输入协议使用的独立 ncalrpc endpoint 名称；旧版 TIP 仍连接 [`crate::rpc::default_pipe_name`]。
 pub fn pipe_name() -> std::io::Result<String> {
-    crate::windows_security::RuntimeIdentity::current()?.pipe_name("input")
+    crate::ncalrpc::endpoint_name("input")
 }
 
 const ID_LENGTH: usize = 16;
