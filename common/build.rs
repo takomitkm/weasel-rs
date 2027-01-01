@@ -1,5 +1,6 @@
+use std::path::PathBuf;
+
 fn main() {
-    use std::path::PathBuf;
     build_identity();
     build_rpc_idl();
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
