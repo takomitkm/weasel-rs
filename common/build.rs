@@ -237,6 +237,10 @@ fn build_rpc_idl() {
         .file(idl_dir.join("weasel_rpc_server.c"))
         .include(&idl_dir)
         .include(&stub_dir)
+        // MIDL 生成的 _c.c/_s.c 把过程体包在 #if !defined(__RPC_WIN64__/__RPC_WIN32__)
+        // 里；这两个宏不由 stub 自身定义，必须由编译方显式传入，否则过程被预处理器
+        // 剔除，链接报 7 个 unresolved（Wcl* / WeaselRpcSrv_v1_0_s_ifspec）。
+        .define(&format!("__RPC_{}__", stub_env.to_uppercase()), None)
         .flag_if_supported("/W1")
         .flag_if_supported("/wd4100")
         .flag_if_supported("/wd4189")
