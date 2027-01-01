@@ -156,11 +156,28 @@ fn build_rpc_idl() {
         println!("cargo:warning=midl.exe (Windows SDK) not found; skipping ncalrpc stub codegen");
         return;
     };
+    // MIDL 默认调用 cl.exe 作预处理器并需要 VS 的 INCLUDE/LIB 环境；CI 未进入
+    // VS Developer Shell 时会报 MIDL1005 (cannot find C preprocessor cl.exe)。
+    // 因此通过 VsDevCmd.bat 建立 x64 主机环境再运行 midl（与本地 PoC CI 配方一致）。
+    let devcmd = find_vsdevcmd();
     for idl in ["weasel_rpc.idl", "weasel_rpc_srv.idl"] {
-        let status = Command::new(&midl)
-            .args(["/nologo", "/target", "NT62", "/notlb", "/out"])
-            .arg(&out)
-            .arg(idl_dir.join(idl))
+        let mut command = Command::new("cmd");
+        command.args(["/d", "/s", "/c"]);
+        let mut script = String::new();
+        if let Some(cmd_path) = &devcmd {
+            script.push_str(&format!(
+                "call \"{}\" -arch=x64 -host_arch=x64 -no_logo && ",
+                cmd_path.display()
+            ));
+        }
+        script.push_str(&format!(
+            "\"{}\" /nologo /target NT62 /notlb /out \"{}\" \"{}\"",
+            midl.display(),
+            out.display(),
+            idl_dir.join(idl).display()
+        ));
+        let status = command
+            .arg(script)
             .status()
             .expect("failed to launch midl.exe");
         assert!(status.success(), "midl.exe failed for {idl}: {status}");
@@ -216,6 +233,23 @@ fn find_midl() -> Option<PathBuf> {
         .collect();
     found.sort();
     found.pop()
+}
+
+/// 查找 VS 的 VsDevCmd.bat（为 MIDL 的 cl.exe 预处理器建立 INCLUDE/LIB/PATH）。
+fn find_vsdevcmd() -> Option<PathBuf> {
+    let vswhere =
+        PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+    let installation = std::process::Command::new(vswhere)
+        .args(["-latest", "-products", "*", "-property", "installationPath"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))?;
+    let path = installation
+        .join("Common7")
+        .join("Tools")
+        .join("VsDevCmd.bat");
+    path.is_file().then_some(path)
 }
 
 fn build_identity() {
