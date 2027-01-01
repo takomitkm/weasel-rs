@@ -156,31 +156,29 @@ fn build_rpc_idl() {
         println!("cargo:warning=midl.exe (Windows SDK) not found; skipping ncalrpc stub codegen");
         return;
     };
-    // MIDL 默认调用 cl.exe 作预处理器并需要 VS 的 INCLUDE/LIB 环境；CI 未进入
-    // VS Developer Shell 时会报 MIDL1005 (cannot find C preprocessor cl.exe)。
-    // 因此通过 VsDevCmd.bat 建立 x64 主机环境再运行 midl（与本地 PoC CI 配方一致）。
-    // MIDL 默认调用 cl.exe 作预处理器并需要 VS 的 INCLUDE/LIB 环境；CI 未进入
-    // VS Developer Shell 时会报 MIDL1005 (cannot find C preprocessor cl.exe)。
-    // pwsh 传递含空格带引号的参数不会像 Rust->cmd 那样把 " 转义成 \"；
-    // 用 pwsh 在同一进程内先调用 VsDevCmd.bat，再运行 midl.exe。
-    let devcmd = find_vsdevcmd();
+    // MIDL 默认在 PATH 上找 cl.exe 作预处理器；CI 未进入 VS Developer Shell 时报
+    // MIDL1005 (cannot find C preprocessor cl.exe)。按微软文档显式指定 /cpp_cmd + /cpp_opt：
+    // https://learn.microsoft.com/en-us/windows/win32/midl/-cpp-cmd
+    // 不依赖任何 shell 环境（VsDevCmd.bat 的环境改动无法跨批处理进程传递给 midl）。
+    let cl = find_cl().expect("cl.exe (MSVC x64 host toolchain) is required for midl");
+    // cc::Build 也通过 PATH 查找 cl.exe；CI 未进入 Developer Shell 时补上 x64 主机工具目录。
+    if let Some(bin) = cl.parent() {
+        let paths = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .expect("valid PATH");
+        unsafe { std::env::set_var("PATH", paths) };
+    }
+    let cpp_opt = msvc_preprocessor_options();
     for idl in ["weasel_rpc.idl", "weasel_rpc_srv.idl"] {
-        let mut script = String::new();
-        if let Some(cmd_path) = &devcmd {
-            script.push_str(&format!(
-                "& \"{}\" -arch=x64 -host_arch=x64 -no_logo; if ($LASTEXITCODE -ne 0) {{ throw 'VsDevCmd failed' }}; ",
-                cmd_path.display()
-            ));
-        }
-        script.push_str(&format!(
-            "& \"{}\" /nologo /target NT62 /notlb /out \"{}\" \"{}\"",
-            midl.display(),
-            out.display(),
-            idl_dir.join(idl).display()
-        ));
-        let status = Command::new("pwsh")
-            .args(["-NoProfile", "-Command"])
-            .arg(script)
+        let status = Command::new(&midl)
+            .args(["/nologo", "/target", "NT62", "/notlb", "/cpp_cmd"])
+            .arg(&cl)
+            .arg("/cpp_opt")
+            .arg(&cpp_opt)
+            .arg("/out")
+            .arg(&out)
+            .arg(idl_dir.join(idl))
             .status()
             .expect("failed to launch midl.exe");
         assert!(status.success(), "midl.exe failed for {idl}: {status}");
@@ -238,21 +236,71 @@ fn find_midl() -> Option<PathBuf> {
     found.pop()
 }
 
-/// 查找 VS 的 VsDevCmd.bat（为 MIDL 的 cl.exe 预处理器建立 INCLUDE/LIB/PATH）。
-fn find_vsdevcmd() -> Option<PathBuf> {
+/// 查找最新 VS 安装目录（vswhere，CI 的 windows-2022 / vs2026-arm 均自带）。
+fn vs_installation() -> Option<PathBuf> {
     let vswhere =
         PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
-    let installation = std::process::Command::new(vswhere)
+    let output = std::process::Command::new(vswhere)
         .args(["-latest", "-products", "*", "-property", "installationPath"])
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))?;
-    let path = installation
-        .join("Common7")
-        .join("Tools")
-        .join("VsDevCmd.bat");
-    path.is_file().then_some(path)
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+}
+
+/// 查找 x64 主机版 cl.exe（供 MIDL /cpp_cmd）。
+fn find_cl() -> Option<PathBuf> {
+    let tools = vs_installation()?.join("VC").join("Tools").join("MSVC");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&tools)
+        .ok()?
+        .flatten()
+        .map(|entry| {
+            entry
+                .path()
+                .join("bin")
+                .join("Hostx64")
+                .join("x64")
+                .join("cl.exe")
+        })
+        .filter(|path| path.is_file())
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+/// 构造 MIDL /cpp_opt 参数：/E 预处理器模式 + MSVC 与 Windows SDK 的 include 目录。
+/// 路径含空格时按 cl.exe 参数加引号；MIDL 会将其原样拼到 /cpp_cmd 之后。
+fn msvc_preprocessor_options() -> String {
+    let mut opts = String::from("/E /nologo");
+    if let Some(vs) = vs_installation() {
+        let tools = vs.join("VC").join("Tools").join("MSVC");
+        if let Ok(entries) = std::fs::read_dir(&tools) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("include"))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            if let Some(inc) = dirs.pop() {
+                opts.push_str(&format!(" /I\"{}\"", inc.display()));
+            }
+        }
+    }
+    let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\Include");
+    if let Ok(entries) = std::fs::read_dir(&kits) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path().join("um"))
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        if let Some(inc) = dirs.pop() {
+            opts.push_str(&format!(" /I\"{}\"", inc.display()));
+        }
+    }
+    opts
 }
 
 fn build_identity() {
