@@ -51,11 +51,19 @@ impl RpcClient {
         Self::connect_as(pipe_name, crate::message::PeerRole::Unspecified).await
     }
 
-    /// 在总超时期限内连接，并仅对端点暂时不可用的错误重试。
+    /// 在总超时期限内连接，只对「服务端暂时不可达/暂时不可用」的错误短退避重试。
     ///
-    /// TODO(RPC-GAP: no ERROR_PIPE_BUSY): ncalrpc 无 Named Pipe 的 ERROR_PIPE_BUSY，
-    /// 端点未就绪时返回 RPC_S_SERVER_UNAVAILABLE / RPC_S_UNKNOWN_IF；
-    /// 此处按短退避重试，与旧行为等价但错误码不同。
+    /// TODO(RPC-GAP: no ERROR_PIPE_BUSY): ncalrpc 没有 Named Pipe 的 ERROR_PIPE_BUSY(111)——
+    /// np 下那是「管道名存在但全部实例正忙」，客户端只能无脑重试。RPC 错误码族更细分
+    /// （winerror.h 的 RPC_S_*），因此不照搬无脑重试，按瞬时/永久分类：
+    /// - 瞬时（退避重试）：1722 RPC_S_SERVER_UNAVAILABLE（endpoint 无人监听，服务端未启动
+    ///   或正在重启）、1723 RPC_S_SERVER_TOO_BUSY、1726 RPC_S_CALL_FAILED 与
+    ///   1727 RPC_S_CALL_FAILED_DNE（调用送达但服务端进程中途退出）、
+    ///   1753 EPT_S_NOT_REGISTERED（端点注册竞态；ncalrpc 直连少见，留作兜底）。
+    /// - 永久（立即返回，不重试）：5 RPC_S_ACCESS_DENIED（安全回调/授权拒绝——重试只会
+    ///   把必然失败的连接拖满超时）、1717 RPC_S_UNKNOWN_IF（接口未注册，即新旧版本
+    ///   不匹配）。1740 RPC_S_DUPLICATE_ENDPOINT / 1715 RPC_S_NOT_LISTENING 是服务端
+    ///   配置错误，不会出现在客户端连接路径。
     ///
     /// 超时只覆盖连接尝试；后续 RPC 请求应由调用方纳入自己的操作期限。
     pub async fn connect_as_with_timeout(
@@ -69,7 +77,7 @@ impl RpcClient {
                     Err(RpcError::Io(error))
                         if matches!(
                             error.raw_os_error(),
-                            Some(1722) | Some(1723) | Some(1753) | Some(5)
+                            Some(1722) | Some(1723) | Some(1726) | Some(1727) | Some(1753)
                         ) =>
                     {
                         tokio::time::sleep(runtime::CONNECT_RETRY_DELAY).await;

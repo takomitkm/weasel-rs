@@ -1,50 +1,60 @@
-# 小狼毫 RS 输入法
+# transport/ncalrpc：Named Pipe → ncalrpc 移植
 
-基于 中州韵输入法引擎 / Rime Input Method Engine 的 Windows 输入法
+本分支把 weasel-rs 全部进程间传输从 Named Pipe 换成 Windows RPC 运行时（ncalrpc 协议序列）。
+`ipc-core` / `data_frame` / `codec` / 握手协议零改动——传输层以 `AsyncRead + AsyncWrite`
+接缝替换。项目本体介绍与构建方式见 `master` 分支 README。
 
-项目主页：[https://rime.im](https://rime.im)
+## 传输层文件地图
 
-项目使用 [BSD-3-Clause](LICENSE) 开源许可，
+| 文件 | 角色 |
+|---|---|
+| `common/rpcidl/weasel_rpc.idl` | 客户端接口（`Wcl*`）：`[context_handle]`、`WclOpen/Send/Receive/Close/QueryServerPid/Ping` |
+| `common/rpcidl/weasel_rpc_srv.idl` | 服务端接口（`Wsr*`）：与客户端 wire 等价（同 UUID/版本），拆两份以避开 client stub 与 manager 重名 |
+| `common/rpcidl/weasel_rpc_client.c` | 绑定（`RpcStringBindingComposeW`/`RpcBindingFromStringBindingW`/`RpcBindingSetAuthInfoExW`，WINNT + PKT_PRIVACY）与 MIDL 存根异常的 SEH 封装 |
+| `common/rpcidl/weasel_rpc_server.c` | `RpcServerUseProtseqEpW`/`RpcServerRegisterIfEx`（`RPC_IF_ALLOW_SECURE_ONLY \| RPC_IF_AUTOLISTEN`）、安全回调（`RPC_CALL_ATTRIBUTES_V2_W`）、连接表与推送队列 |
+| `common/src/ncalrpc.rs` | `RpcStream`（AsyncRead/AsyncWrite）、`PipeListener`、endpoint 命名 `weasel-rs-<组件>-<用户SID>-<登录SID>`、per-endpoint SID 白名单 |
 
-本项目基于诸多开源组件及技术，其许可清单见 [第三方许可清单](THIRD-PARTY-LICENSES.txt)。
+## np 有、ncalrpc 没有对应物的能力（代码内统一标注 `TODO(RPC-GAP: …)`）
 
-下载最新版本：[Releases](https://github.com/ksqsf/weasel-rs/releases)
+1. **`kernel-acl-inspection`**（`common/tests/rpc_security_and_cancellation.rs`）
+   np 端点是内核对象：安全描述符可查询，测试能读 SDDL/DACL 断言访问策略。
+   ncalrpc endpoint 是 RPC 运行时内部对象，没有可查询的内核 SD。
+   替代：授权全部收进进程内判定——安全回调只做认证级别粗过滤，端点粒度策略在
+   `weasel_rpc_on_open` 按调用者 SID（`RpcImpersonateClient` + `TokenUser`）对照
+   per-endpoint 白名单。基于 SDDL 字符串的内核 ACL 断言无法迁移，相关测试改写为
+   行为断言（允许/拒绝），不再读 SD。
 
-## 安装与使用
+2. **`multi-endpoint-teardown`**（`common/src/ncalrpc.rs` `PipeListener::drop`、
+   `common/rpcidl/weasel_rpc_server.c`）
+   np 的「端点注销」是管道名内核对象的自然生命周期：listener 持有的实例句柄全部关闭，
+   名字即释放，粒度天然是 per-listener（旧代码没有、也不需要显式注销逻辑）。
+   RPC 侧 `RpcServerUseProtseqEp` 没有对应的「注销单个 endpoint」API，
+   只有接口级 `RpcServerUnregisterIfEx`（连同该接口的全部 endpoint）。
+   替代：`PipeListener::drop` 摘除 Rust 侧 acceptor 表项——该 endpoint 之后的
+   `WsrOpen` 查不到 acceptor，一律拒绝；endpoint 本体随进程退出回收。
+   对 weasel-rs 的实际拓扑（server 进程 control+input 两个 endpoint、其余进程各一个，
+   且监听器与进程同生命周期）无行为影响。
 
-软件适用于 Windows 10 (1809 版本及以上) ~ Windows 11，
-部分功能要求具有 Windows 10 (版本 1903) 或更新版本的操作系统。
+3. **`no accept-backpressure`**（`common/src/ncalrpc.rs` `Acceptor`）
+   np 可用「预创建实例数」做 accept 背压：不补建下一实例，客户端就吃
+   ERROR_PIPE_BUSY，服务端因此能反压 accept 速度。
+   ncalrpc 在 `RPC_IF_AUTOLISTEN` 下没有「暂停 accept」钩子——RPC 运行时总是先建
+   连接实例再调 `WsrOpen`，接收端只能事后拒绝。
+   现状：accept 通道保持无界（保证首帧不丢），不实现限流。
 
-安装完成后，选择*输入法指示器*中的 Rime 图标，开始使用小狼毫进行输入。
-右键输入法状态指示器（或在设置中开启托盘图标后，右键系统*托盘区* Rime 图标），
-可通过设置 / 用户文件夹对小狼毫及 Rime 输入引擎进行自定义配置。
+4. **`no ERROR_PIPE_BUSY`**（`common/src/rpc/client.rs` `connect_as_with_timeout`）
+   ERROR_PIPE_BUSY(111) 是 np 特有错误码，np 客户端对它只能无脑重试。
+   RPC 错误码族（winerror.h `RPC_S_*`）更细分，因此改为按语义分类：
+   瞬时（1722 SERVER_UNAVAILABLE、1723 SERVER_TOO_BUSY、1726/1727 CALL_FAILED(_DNE)、
+   1753 EPT_S_NOT_REGISTERED）退避重试；
+   永久（5 ACCESS_DENIED、1717 UNKNOWN_IF——授权拒绝/接口不匹配）立即返回。
 
-Rime 配置决定输入法的输入方案与交互，见 [Rime定制指南](https://github.com/rime/home/wiki/CustomizationGuide) 进行配置。
+## 有意保留的差异
 
-小狼毫配置决定输入法的外观、与操作系统和应用的交互方式，见程序附带【设置】应用或源码中的配置文件 schema 进行配置。
-
-小狼毫 RS **不兼容** 小狼毫 (C/C++版) 的配置文件 (weasel.yaml/weasel.custom.yaml) 。
-
-## 自定义皮肤
-
-小狼毫通过 wasm 提供自定义皮肤接口，但目前并不保证接口稳定。
-`themes/wasm/` 下包括 SDK 及自带主题源码，可供参考。
-
-## 构建
-
-开发构建：
-
-```powershell
-# 首先下载构建所需要的组件
-.\scripts\download_librime.ps1
-.\scripts\download_vcredist.ps1
-cargo build --workspace --release
-```
-
-发布构建：
-
-```powershell
-# 构建输入法及安装包
-.\scripts\build-release.ps1
-.\scripts\build-installer.ps1
-```
+- **服务端身份**：ncalrpc 互认证是账户级（同用户的伪装服务端无法在 RPC 层区分），
+  服务端真实身份仍由上层 owner-token 协议核验；`server_pid()` 来自 `WsrQueryServerPid`
+  自报值，仅用于 broker 的所有权对照，属弱校验。
+- **有界等待**：同步超时 API（`RpcMgmtSetComTimeout`/`RPC_C_OPT_CALL_TIMEOUT`）对
+  ncalrpc 无效，`Receive` 的有界等待由服务端 1 s 切片轮询实现。
+- **不使用 `[callback]`**：回调有 1 MiB 以下单次输出上限且非多线程安全，
+  服务端推送一律走通知向 `context handle` 的 `Receive`。

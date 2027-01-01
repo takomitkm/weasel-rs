@@ -209,29 +209,106 @@ fn build_rpc_idl() {
         );
     }
 
-    // MIDL 生成的 C 存根与 SEH 适配层由 cc 编译；rpcrt4 由系统提供。
-    let mut build = cc::Build::new();
-    build
+    // 公共编译开关：/W1 + 抑制 MIDL 存根里的良性警告 + UTF-8 源码。
+    let common_flags = ["/W1", "/wd4100", "/wd4189", "/wd4267", "/wd4244", "/utf-8"];
+    let rpc_macro = format!("__RPC_{}__", stub_env.to_uppercase());
+
+    // 拆成两个静态库：MIDL 存根（weasel_rpc_stubs）与手写 SEH 适配层（weasel_rpc_shim）。
+    // 单库时链接期只见适配层 TU 的符号，存根成员全部 unresolved（Wcl* / *_s_ifspec）；
+    // 分库后可对每个 .lib 单独用 dumpbin 核对导出（见 audit_archives）。
+    // MIDL 生成的 _c.c/_s.c 含 `#if !defined(__RPC_WIN64__) #error ...` 平台自检，
+    // 显式传入与 /env 一致的宏，杜绝"过程体被剔除 → 链接缺符号"。
+    let mut stubs = cc::Build::new();
+    stubs
         .file(stub_dir.join("weasel_rpc_c.c"))
         .file(stub_dir.join("weasel_rpc_srv_s.c"))
-        .file(idl_dir.join("weasel_rpc_client.c"))
+        .include(&idl_dir)
+        .include(&stub_dir)
+        .define(&rpc_macro, None);
+    for flag in common_flags {
+        stubs.flag_if_supported(flag);
+    }
+    stubs.compile("weasel_rpc_stubs");
+
+    let mut shim = cc::Build::new();
+    shim.file(idl_dir.join("weasel_rpc_client.c"))
         .file(idl_dir.join("weasel_rpc_server.c"))
         .include(&idl_dir)
         .include(&stub_dir)
-        // MIDL 生成的 _c.c/_s.c 把过程体包在 #if !defined(__RPC_WIN64__/__RPC_WIN32__)
-        // 里；这两个宏不由 stub 自身定义，必须由编译方显式传入，否则过程被预处理器
-        // 剔除，链接报 7 个 unresolved（Wcl* / WeaselRpcSrv_v1_0_s_ifspec）。
-        .define(&format!("__RPC_{}__", stub_env.to_uppercase()), None)
-        .flag_if_supported("/W1")
-        .flag_if_supported("/wd4100")
-        .flag_if_supported("/wd4189")
-        .flag_if_supported("/wd4267")
-        .flag_if_supported("/wd4244")
-        .flag_if_supported("/utf-8");
-    build.compile("weasel_rpc");
+        .define(&rpc_macro, None);
+    for flag in common_flags {
+        shim.flag_if_supported(flag);
+    }
+    shim.compile("weasel_rpc_shim");
+
+    // 用同目录 dumpbin.exe 审计两个 .lib 的公共符号：存根库必须含 Wcl*/ifspec。
+    // 缺失时在此处响亮失败（先打印命中清单），而不是把问题留给最终链接。
+    audit_archives(cl.parent(), &out);
+
     // rpcrt4：RPC 运行时；advapi32：ConvertSidToStringSidW / 令牌查询。
     println!("cargo:rustc-link-lib=rpcrt4");
     println!("cargo:rustc-link-lib=advapi32");
+}
+
+/// 用 MSVC dumpbin 审计 OUT_DIR 里的 weasel_rpc*.lib：把命中 Wcl / Wsr / ifspec 的
+/// 链接器符号行原样打印成 cargo:warning；存根库一个 Wcl* 都没有时 panic——说明存根
+/// TU 没编进库或导出缺失，链接必挂，在此定位比链接期 7 个 unresolved 更好排查。
+fn audit_archives(bin: Option<&std::path::Path>, out: &std::path::Path) {
+    use std::process::Command;
+    let dumpbin = match bin
+        .map(|dir| dir.join("dumpbin.exe"))
+        .filter(|path| path.is_file())
+    {
+        Some(path) => path,
+        None => {
+            println!("cargo:warning=dumpbin.exe not found; skipping ncalrpc archive audit");
+            return;
+        }
+    };
+    let mut stub_hits = 0usize;
+    let mut archives = 0usize;
+    for entry in std::fs::read_dir(out).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let is_archive = (name.starts_with("weasel_rpc") || name.starts_with("libweasel_rpc"))
+            && (name.ends_with(".lib") || name.ends_with(".a"));
+        if !is_archive {
+            continue;
+        }
+        archives += 1;
+        let Ok(output) = Command::new(&dumpbin)
+            .args(["/nologo", "/linkermember:1"])
+            .arg(&path)
+            .output()
+        else {
+            println!("cargo:warning=dumpbin failed for {name}");
+            continue;
+        };
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let hits: Vec<String> = text
+            .lines()
+            .filter(|line| line.contains("Wcl") || line.contains("Wsr") || line.contains("ifspec"))
+            .map(|line| line.trim().to_owned())
+            .take(24)
+            .collect();
+        stub_hits += hits.iter().filter(|line| line.contains("Wcl")).count();
+        println!(
+            "cargo:warning=ncalrpc archive {name}: {} symbol line(s) hit",
+            hits.len()
+        );
+        for line in hits {
+            println!("cargo:warning=ncalrpc sym {name}: {line}");
+        }
+    }
+    println!("cargo:warning=ncalrpc archives audited: {archives}, Wcl hits: {stub_hits}");
+    assert!(
+        stub_hits > 0,
+        "weasel_rpc stub library lacks Wcl* exports: MIDL stub TUs did not contribute symbols"
+    );
 }
 
 fn find_midl() -> Option<PathBuf> {
@@ -296,39 +373,6 @@ fn msvc_host_bin() -> Option<PathBuf> {
         .collect();
     found.sort();
     found.pop()
-}
-
-/// 构造 MIDL /cpp_opt 参数：/E 预处理器模式 + MSVC 与 Windows SDK 的 include 目录。
-/// 路径含空格时按 cl.exe 参数加引号；MIDL 会将其原样拼到 /cpp_cmd 之后。
-fn msvc_preprocessor_options() -> String {
-    let mut opts = String::from("/E /nologo");
-    if let Some(vs) = vs_installation() {
-        let tools = vs.join("VC").join("Tools").join("MSVC");
-        if let Ok(entries) = std::fs::read_dir(&tools) {
-            let mut dirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path().join("include"))
-                .filter(|p| p.is_dir())
-                .collect();
-            dirs.sort();
-            if let Some(inc) = dirs.pop() {
-                opts.push_str(&format!(" /I\"{}\"", inc.display()));
-            }
-        }
-    }
-    let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\Include");
-    if let Ok(entries) = std::fs::read_dir(&kits) {
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path().join("um"))
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
-        if let Some(inc) = dirs.pop() {
-            opts.push_str(&format!(" /I\"{}\"", inc.display()));
-        }
-    }
-    opts
 }
 
 fn build_identity() {

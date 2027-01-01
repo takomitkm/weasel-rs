@@ -108,6 +108,11 @@ static SERVERS: OnceLock<Mutex<HashMap<u64, ServerEntry>>> = OnceLock::new();
 /// 每个 endpoint 的 accept 队列 + per-endpoint SID 白名单（大小写不敏感）。
 /// 队列元素是 (server_conn, 已登记的入站接收端)：入站在授权成功的那一刻就绑定，
 /// 避免 accept 尚未取走连接时到达的首帧被丢弃。
+///
+/// TODO(RPC-GAP: no accept-backpressure): np 可用「预创建实例数」控制 accept 背压——
+/// 不再补建实例，客户端就吃 ERROR_PIPE_BUSY。ncalrpc 在 RPC_IF_AUTOLISTEN 下没有
+/// 对应钩子：RPC 运行时总是先建连接实例再调 WsrOpen，接收端只能事后拒绝，
+/// 无法「暂停 accept」。这里 accept 通道保持无界（不丢首帧），暂不实现限流。
 struct Acceptor {
     tx: tokio::sync::mpsc::UnboundedSender<(u64, tokio::sync::mpsc::Receiver<Vec<u8>>)>,
     allowed_sids: Vec<String>,
