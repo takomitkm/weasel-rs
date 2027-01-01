@@ -157,11 +157,11 @@ fn build_rpc_idl() {
         return;
     };
     // MIDL 默认在 PATH 上找 cl.exe 作预处理器；CI 未进入 VS Developer Shell 时报
-    // MIDL1005 (cannot find C preprocessor cl.exe)。按微软文档显式指定 /cpp_cmd + /cpp_opt：
-    // https://learn.microsoft.com/en-us/windows/win32/midl/-cpp-cmd
-    // 不依赖任何 shell 环境（VsDevCmd.bat 的环境改动无法跨批处理进程传递给 midl）。
+    // MIDL1005。这里把 x64 主机工具目录拼进 PATH，让 midl 的默认查找（以及 cc::Build）
+    // 都能找到 cl.exe。不传 /cpp_cmd：它不接受含空格的路径（会被按空格拆开，
+    // 报 C1083 "Cannot open source file: 'Files\Microsoft'"）。
+    // 文档：https://learn.microsoft.com/en-us/windows/win32/midl/-cpp-cmd
     let cl = find_cl().expect("cl.exe (MSVC x64 host toolchain) is required for midl");
-    // cc::Build 也通过 PATH 查找 cl.exe；CI 未进入 Developer Shell 时补上 x64 主机工具目录。
     if let Some(bin) = cl.parent() {
         let paths = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
@@ -169,14 +169,9 @@ fn build_rpc_idl() {
         .expect("valid PATH");
         unsafe { std::env::set_var("PATH", paths) };
     }
-    let cpp_opt = msvc_preprocessor_options();
     for idl in ["weasel_rpc.idl", "weasel_rpc_srv.idl"] {
         let status = Command::new(&midl)
-            .args(["/nologo", "/target", "NT62", "/notlb", "/cpp_cmd"])
-            .arg(&cl)
-            .arg("/cpp_opt")
-            .arg(&cpp_opt)
-            .arg("/out")
+            .args(["/nologo", "/target", "NT62", "/notlb", "/out"])
             .arg(&out)
             .arg(idl_dir.join(idl))
             .status()
