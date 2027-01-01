@@ -197,9 +197,22 @@ pub extern "C" fn weasel_rpc_on_client_bytes(server_conn: u64, data: *const u8, 
         .unwrap_or_else(|p| p.into_inner())
         .get(&server_conn)
         .map(|entry| entry.inbound.clone());
-    if let Some(sender) = sender {
-        // 有界通道：满时丢弃并断开（对端超窗，由上层 admission 处理），与旧管道背压语义不同。
-        let _ = sender.try_send(bytes.to_vec());
+    let Some(sender) = sender else {
+        return; // 连接已被移除；丢弃（对端已视为断开）
+    };
+    match sender.try_send(bytes.to_vec()) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            // 入站窗口溢出：诚实客户端受 ipc-core 的 WINDOW 限流，正常不会到这里。
+            // 溢出意味着对端违约。旧 Named Pipe 在此处有写背压；RPC 回调线程不能长期阻塞
+            // （会耗尽 RPC 工作线程池）。因此关闭连接：客户端 reader 得到 EOF，由
+            // ipc-core 的有界重连/自愈恢复。绝不静默丢帧——那会造成消息序列缺口。
+            unsafe { ffi::weasel_rpc_close_conn(server_conn) };
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Disconnected(_)) => {
+            // 接收端已释放（服务端主动 Drop 该 RpcStream）；关闭连接让对端 reader 收敛。
+            unsafe { ffi::weasel_rpc_close_conn(server_conn) };
+        }
     }
 }
 
