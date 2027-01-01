@@ -51,7 +51,7 @@
 /* 建立绑定：ncalrpc:[endpoint] + WINNT/PKT_PRIVACY + 互认证请求。
  * 说明：ncalrpc 的互认证是账户级（同一用户的伪装服务端无法区分，见 ncalrpc.rs 文档），
  * 服务端真实身份仍由上层 owner-token 协议核验。 */
-int weasel_rpc_bind(const unsigned short * endpoint, unsigned long long * binding_out) {
+int __stdcall weasel_rpc_bind(const unsigned short * endpoint, unsigned long long * binding_out) {
     RPC_WSTR string_binding = NULL;
     RPC_BINDING_HANDLE binding = NULL;
     RPC_STATUS st = RpcStringBindingComposeW(
@@ -82,7 +82,7 @@ int weasel_rpc_bind(const unsigned short * endpoint, unsigned long long * bindin
     return 0;
 }
 
-void weasel_rpc_free_binding(unsigned long long binding) {
+void __stdcall weasel_rpc_free_binding(unsigned long long binding) {
     if (binding) {
         RPC_BINDING_HANDLE h = (RPC_BINDING_HANDLE)(UINT_PTR)binding;
         RpcBindingFree(&h);
@@ -91,7 +91,7 @@ void weasel_rpc_free_binding(unsigned long long binding) {
 
 /* 打开连接（返回两个句柄的整数值 + 服务端自报 PID）。
  * open_status 输出服务端授权结果（0 成功）；返回值为 RPC 传输层状态。 */
-int weasel_rpc_open(unsigned long long binding, const unsigned short * endpoint,
+int __stdcall weasel_rpc_open(unsigned long long binding, const unsigned short * endpoint,
                     unsigned long long * conn_data_out, unsigned long long * conn_notify_out,
                     unsigned int * server_pid_out, unsigned long * open_status_out) {
     RPC_STATUS st = RPC_S_OK;
@@ -120,7 +120,7 @@ int weasel_rpc_open(unsigned long long binding, const unsigned short * endpoint,
 }
 
 /* 关闭一个句柄（对 data / notify 各调用一次）。 */
-int weasel_rpc_close(unsigned long long conn) {
+int __stdcall weasel_rpc_close(unsigned long long conn) {
     RPC_STATUS st = RPC_S_OK;
     if (conn) {
         PWEASEL_CONN h = (PWEASEL_CONN)(UINT_PTR)conn;
@@ -130,7 +130,7 @@ int weasel_rpc_close(unsigned long long conn) {
 }
 
 /* 客户端 -> 服务端一帧（走数据向句柄）。 */
-int weasel_rpc_send(unsigned long long conn_data, const unsigned char * data, unsigned long len) {
+int __stdcall weasel_rpc_send(unsigned long long conn_data, const unsigned char * data, unsigned long len) {
     RPC_STATUS st;
     WRAP_RPC(WclSend((PWEASEL_CONN)(UINT_PTR)conn_data, len, (unsigned char *)data));
     return (int)st;
@@ -138,7 +138,7 @@ int weasel_rpc_send(unsigned long long conn_data, const unsigned char * data, un
 
 /* 从通知向句柄取服务端推送。返回 0 且 *eof==1 表示连接结束；
  * 返回 0 且 *eof==0 时 *inout_len 为可用字节数（0 = 1 s 内无数据，应继续轮询）。 */
-int weasel_rpc_receive(unsigned long long conn_notify, unsigned char * data,
+int __stdcall weasel_rpc_receive(unsigned long long conn_notify, unsigned char * data,
                        unsigned long * inout_len, unsigned long * eof_out) {
     RPC_STATUS st;
     *eof_out = 0;
@@ -146,7 +146,7 @@ int weasel_rpc_receive(unsigned long long conn_notify, unsigned char * data,
     return (int)st;
 }
 
-int weasel_rpc_ping(unsigned long long binding) {
+int __stdcall weasel_rpc_ping(unsigned long long binding) {
     RPC_STATUS st;
     WRAP_RPC(WclPing((handle_t)(UINT_PTR)binding));
     return (int)st;

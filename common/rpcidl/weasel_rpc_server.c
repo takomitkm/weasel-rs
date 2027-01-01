@@ -187,7 +187,7 @@ static int call_identity(unsigned long * pid, unsigned short * sid_out, unsigned
  * 单进程多端点：每次 listen 复用同一接口向量（重复注册返回 RPC_S_ALREADY_REGISTERED）。
  * TODO(RPC-GAP: multi-endpoint-teardown): 微软无端点粒度注销，stop_listening 为进程级。
  * Rust 侧 PipeListener::drop 因此不调用它，交给进程退出（weasel-rs 每进程实际只保留一个服务端）。 */
-int weasel_rpc_listen(const unsigned short * endpoint) {
+int __stdcall weasel_rpc_listen(const unsigned short * endpoint) {
     RPC_STATUS st = RpcServerUseProtseqEpW(
         (RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT, (RPC_WSTR)endpoint, NULL);
     if (st != RPC_S_OK) return (int)st;
@@ -201,7 +201,7 @@ int weasel_rpc_listen(const unsigned short * endpoint) {
     return 0;
 }
 
-void weasel_rpc_stop_listening(void) {
+void __stdcall weasel_rpc_stop_listening(void) {
     RpcServerUnregisterIfEx(WeaselRpcSrv_v1_0_s_ifspec, NULL, 0);
 }
 
@@ -365,7 +365,7 @@ void WsrPing(handle_t hBinding) { (void)hBinding; }
 
 /* 服务端 -> 客户端一帧：排入该连接出站队列并唤醒 WsrReceive。
  * 返回 0 = 成功；非 0 = 连接已失效/关闭（Rust 侧据此断开，不 panic）。 */
-int weasel_rpc_push(unsigned long long id, const unsigned char * data, unsigned long len) {
+int __stdcall weasel_rpc_push(unsigned long long id, const unsigned char * data, unsigned long len) {
     WeaselServerConn * c = table_lookup(id);
     if (!c || len == 0 || len > WEASEL_RPC_MAX_FRAME) return 1;
     EnterCriticalSection(&c->lock);
@@ -388,7 +388,7 @@ int weasel_rpc_push(unsigned long long id, const unsigned char * data, unsigned 
 }
 
 /* 服务端主动断开：标记 closed 并唤醒 Receive；conn 释放仍归 rundown / WsrClose 引用计数。 */
-void weasel_rpc_close_conn(unsigned long long id) {
+void __stdcall weasel_rpc_close_conn(unsigned long long id) {
     WeaselServerConn * c = table_lookup(id);
     if (!c) return;
     EnterCriticalSection(&c->lock);
@@ -397,13 +397,13 @@ void weasel_rpc_close_conn(unsigned long long id) {
     LeaveCriticalSection(&c->lock);
 }
 
-int weasel_rpc_client_pid(unsigned long long id) {
+int __stdcall weasel_rpc_client_pid(unsigned long long id) {
     WeaselServerConn * c = table_lookup(id);
     return c ? (int)c->client_pid : 0;
 }
 
 /* 客户端可执行文件名（替代 GetNamedPipeClientProcessId + QueryFullProcessImageNameW，用于 per-app 配置，非认证）。 */
-int weasel_rpc_client_executable(unsigned long long id, unsigned short * exe_out, unsigned long cap) {
+int __stdcall weasel_rpc_client_executable(unsigned long long id, unsigned short * exe_out, unsigned long cap) {
     WeaselServerConn * c = table_lookup(id);
     if (!c || c->client_pid == 0 || !exe_out || cap < 2) return 0;
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, c->client_pid);
@@ -416,4 +416,4 @@ int weasel_rpc_client_executable(unsigned long long id, unsigned short * exe_out
     return (int)len;
 }
 
-int weasel_rpc_test_cancel(void) { return (int)RpcServerTestCancel(NULL); }
+int __stdcall weasel_rpc_test_cancel(void) { return (int)RpcServerTestCancel(NULL); }
