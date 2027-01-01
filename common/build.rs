@@ -169,10 +169,24 @@ fn build_rpc_idl() {
         .expect("valid PATH");
         unsafe { std::env::set_var("PATH", paths) };
     }
+
+    // 每个目标架构需要自己的存根宽度：MIDL /env 默认跟随 midl.exe 的宿主（x64），
+    // 生成的 win64 存根在 i686 目标上链接缺符号。按目标 env 分目录生成 win64 / win32
+    // 两套存根，cc 只编译与 CARGO_CFG_TARGET_ARCH 匹配的一套。
+    // 文档：https://learn.microsoft.com/en-us/windows/win32/midl/-env
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let stub_env = match target_arch.as_str() {
+        "x86" => "win32",
+        _ => "win64",
+    };
+    let stub_dir = out.join(stub_env);
+    let _ = std::fs::create_dir_all(&stub_dir);
     for idl in ["weasel_rpc.idl", "weasel_rpc_srv.idl"] {
         let status = Command::new(&midl)
-            .args(["/nologo", "/target", "NT62", "/notlb", "/out"])
-            .arg(&out)
+            .args([
+                "/nologo", "/target", "NT62", "/notlb", "/env", stub_env, "/out",
+            ])
+            .arg(&stub_dir)
             .arg(idl_dir.join(idl))
             .status()
             .expect("failed to launch midl.exe");
@@ -187,19 +201,19 @@ fn build_rpc_idl() {
         "weasel_rpc_srv_s.c",
     ] {
         assert!(
-            out.join(generated).exists(),
+            stub_dir.join(generated).exists(),
             "MIDL did not emit {generated}"
         );
     }
 
     // MIDL 生成的 C 存根与 SEH 适配层由 cc 编译；rpcrt4 由系统提供。
     cc::Build::new()
-        .file(out.join("weasel_rpc_c.c"))
-        .file(out.join("weasel_rpc_srv_s.c"))
+        .file(stub_dir.join("weasel_rpc_c.c"))
+        .file(stub_dir.join("weasel_rpc_srv_s.c"))
         .file(idl_dir.join("weasel_rpc_client.c"))
         .file(idl_dir.join("weasel_rpc_server.c"))
         .include(&idl_dir)
-        .include(&out)
+        .include(&stub_dir)
         .flag_if_supported("/W1")
         .flag_if_supported("/wd4100")
         .flag_if_supported("/wd4189")
