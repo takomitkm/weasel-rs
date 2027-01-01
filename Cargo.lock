@@ -6581,6 +6581,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "weasel-transport-bench"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "weasel-common",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"

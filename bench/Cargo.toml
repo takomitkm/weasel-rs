@@ -1,0 +1,10 @@
+[package]
+name = "weasel-transport-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license.workspace = true
+
+[dependencies]
+weasel-common = { path = "../common" }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "io-util"] }
