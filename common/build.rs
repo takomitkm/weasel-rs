@@ -159,25 +159,27 @@ fn build_rpc_idl() {
     // MIDL 默认调用 cl.exe 作预处理器并需要 VS 的 INCLUDE/LIB 环境；CI 未进入
     // VS Developer Shell 时会报 MIDL1005 (cannot find C preprocessor cl.exe)。
     // 因此通过 VsDevCmd.bat 建立 x64 主机环境再运行 midl（与本地 PoC CI 配方一致）。
-    // cmd /s /c 只保留首尾一对引号；VsDevCmd.bat 路径含空格，调用内部用 call，
-    // 不再额外给路径套引号（否则会出现 '\"...\"' 双重引号而被 cmd 拒绝）。
+    // MIDL 默认调用 cl.exe 作预处理器并需要 VS 的 INCLUDE/LIB 环境；CI 未进入
+    // VS Developer Shell 时会报 MIDL1005 (cannot find C preprocessor cl.exe)。
+    // pwsh 传递含空格带引号的参数不会像 Rust->cmd 那样把 " 转义成 \"；
+    // 用 pwsh 在同一进程内先调用 VsDevCmd.bat，再运行 midl.exe。
     let devcmd = find_vsdevcmd();
     for idl in ["weasel_rpc.idl", "weasel_rpc_srv.idl"] {
         let mut script = String::new();
         if let Some(cmd_path) = &devcmd {
             script.push_str(&format!(
-                "call {} -arch=x64 -host_arch=x64 -no_logo && ",
+                "& \"{}\" -arch=x64 -host_arch=x64 -no_logo; if ($LASTEXITCODE -ne 0) {{ throw 'VsDevCmd failed' }}; ",
                 cmd_path.display()
             ));
         }
         script.push_str(&format!(
-            "{} /nologo /target NT62 /notlb /out {} {}",
+            "& \"{}\" /nologo /target NT62 /notlb /out \"{}\" \"{}\"",
             midl.display(),
             out.display(),
             idl_dir.join(idl).display()
         ));
-        let status = Command::new("cmd")
-            .args(["/d", "/s", "/c"])
+        let status = Command::new("pwsh")
+            .args(["-NoProfile", "-Command"])
             .arg(script)
             .status()
             .expect("failed to launch midl.exe");
