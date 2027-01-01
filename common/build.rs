@@ -202,14 +202,23 @@ fn build_rpc_idl() {
         "weasel_rpc_srv.h",
         "weasel_rpc_srv_s.c",
     ] {
+        let path = stub_dir.join(generated);
+        let meta = std::fs::metadata(&path).ok();
+        println!(
+            "cargo:warning=ncalrpc stub {generated}: {}",
+            meta.as_ref()
+                .map(|m| format!("{} bytes", m.len()))
+                .unwrap_or_else(|| "MISSING".into())
+        );
         assert!(
-            stub_dir.join(generated).exists(),
+            meta.map(|m| m.len() > 0).unwrap_or(false),
             "MIDL did not emit {generated}"
         );
     }
 
     // MIDL 生成的 C 存根与 SEH 适配层由 cc 编译；rpcrt4 由系统提供。
-    cc::Build::new()
+    let build = cc::Build::new();
+    build
         .file(stub_dir.join("weasel_rpc_c.c"))
         .file(stub_dir.join("weasel_rpc_srv_s.c"))
         .file(idl_dir.join("weasel_rpc_client.c"))
@@ -221,8 +230,13 @@ fn build_rpc_idl() {
         .flag_if_supported("/wd4189")
         .flag_if_supported("/wd4267")
         .flag_if_supported("/wd4244")
-        .flag_if_supported("/utf-8")
-        .compile("weasel_rpc");
+        .flag_if_supported("/utf-8");
+    println!(
+        "cargo:warning=ncalrpc cc target={}",
+        build.get_compiler().path().display()
+    );
+    std::env::set_var("CC_ENABLE_DEBUG_OUTPUT", "1");
+    build.compile("weasel_rpc");
     // rpcrt4：RPC 运行时；advapi32：ConvertSidToStringSidW / 令牌查询。
     println!("cargo:rustc-link-lib=rpcrt4");
     println!("cargo:rustc-link-lib=advapi32");
