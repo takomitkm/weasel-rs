@@ -1,7 +1,10 @@
 //! 通过真实 ncalrpc 连接验证准入与空闲回收行为，对应规约 `Admission.tla`。
 
 use tokio::runtime::Builder;
-use weasel_common::{input::{Sender, TipId, proto::server_frame::Body}, ncalrpc::RpcStream};
+use weasel_common::{
+    input::{Sender, TipId, proto::server_frame::Body},
+    ncalrpc::RpcStream,
+};
 use weasel_ipc_core::{
     message::{Attach, Progress},
     server::Limits,
@@ -25,12 +28,7 @@ async fn open(name: &str) -> RpcStream {
     timeout(LIMIT, opened).await.expect("可以连接")
 }
 
-async fn write_message(
-    pipe: &mut RpcStream,
-    message: ToServer,
-    tip: Option<TipId>,
-    focused: bool,
-) {
+async fn write_message(pipe: &mut RpcStream, message: ToServer, tip: Option<TipId>, focused: bool) {
     data_frame::write(pipe, &ClientFrame::new(message, Sender { tip, focused }))
         .await
         .expect("可以发送");

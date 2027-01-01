@@ -146,7 +146,14 @@ fn build_rpc_idl() {
 
     // MIDL 编译器随 Windows SDK 提供；/target NT62 等效 /Oicf /error all /robust /protocol all。
     // 文档：https://learn.microsoft.com/en-us/windows/win32/rpc/generating-the-stub-files
-    let midl = find_midl().expect("midl.exe (Windows SDK) is required for ncalrpc");
+    //
+    // 找不到 midl.exe 时跳过存根生成与 C 编译（仅本地跨目标 cargo check 会走到这里，
+    // 用于类型检查 Rust 侧 FFI 与逻辑）。CI 的 windows-2022 runner 必带 SDK：若届时
+    // 探测失败，缺少的 weasel_rpc_* 符号会在最终链接期报错（响亮的失败），不会假绿。
+    let Some(midl) = find_midl() else {
+        println!("cargo:warning=midl.exe (Windows SDK) not found; skipping ncalrpc stub codegen");
+        return;
+    };
     for idl in ["weasel_rpc.idl", "weasel_rpc_srv.idl"] {
         let status = Command::new(&midl)
             .args(["/nologo", "/target", "NT62", "/notlb", "/out"])

@@ -14,8 +14,6 @@ pub mod message;
 #[cfg(windows)]
 pub mod ncalrpc;
 #[cfg(windows)]
-pub mod pipe;
-#[cfg(windows)]
 pub mod process;
 pub mod rime_task;
 pub mod rpc;

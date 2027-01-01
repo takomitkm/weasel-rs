@@ -23,7 +23,7 @@ use weasel_common::{
             CandidateAction, CandidatePage, ClientFrame, Policy, RendererPreedit, ServerFrame,
         },
     },
-    pipe::{PipeAccess, PipeListener},
+    ncalrpc::PipeListener,
 };
 use weasel_ipc_core::{
     message::ToServer,
@@ -86,7 +86,7 @@ impl Server {
             .enable_all()
             .build()
             .unwrap();
-        let listener = PipeListener::new(pipe_name.clone(), PipeAccess::Input);
+        let listener = PipeListener::new(pipe_name.clone(), true);
         runtime.block_on(listener.bind()).unwrap();
         // 每个生成用例结束时退出 accept 或挂起的请求，避免累积后台线程。
         let (stop, stopped) = tokio::sync::oneshot::channel();

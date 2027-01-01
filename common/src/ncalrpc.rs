@@ -242,8 +242,14 @@ pub fn endpoint_name(component: &str) -> io::Result<String> {
 /// 遵循微软 "Do Not Use Endpoint Security"）。
 pub struct PipeListener {
     endpoint: String,
-    registered: bool,
-    rx: tokio::sync::mpsc::UnboundedReceiver<(u64, tokio::sync::mpsc::Receiver<Vec<u8>>)>,
+    registered: std::sync::atomic::AtomicBool,
+    rx: std::sync::Arc<
+        tokio::sync::Mutex<
+            Option<
+                tokio::sync::mpsc::UnboundedReceiver<(u64, tokio::sync::mpsc::Receiver<Vec<u8>>)>,
+            >,
+        >,
+    >,
 }
 
 impl PipeListener {
@@ -271,8 +277,8 @@ impl PipeListener {
             );
         Self {
             endpoint,
-            registered: false,
-            rx,
+            registered: std::sync::atomic::AtomicBool::new(false),
+            rx: std::sync::Arc::new(tokio::sync::Mutex::new(Some(rx))),
         }
     }
 
@@ -281,8 +287,19 @@ impl PipeListener {
     }
 
     /// 注册端点（幂等）。首个注册者独占，冲突返回 [`RpcError::Io`]（`RPC_S_DUPLICATE_ENDPOINT`）。
-    pub fn bind(&mut self) -> io::Result<()> {
-        if self.registered {
+    /// 采用内部可变状态，允许 `accept(&self)` 与并发等待者共用同一监听器（生产端点常以
+    /// `Arc<RpcServer>` 共享，与既有 Named Pipe 版行为一致）。
+    pub fn bind(&self) -> io::Result<()> {
+        if self
+            .registered
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
             return Ok(());
         }
         let endpoint = to_utf16(&self.endpoint);
@@ -290,21 +307,28 @@ impl PipeListener {
         // weasel_rpc_on_open 逐连接判定（per-endpoint），不经 C 传递。
         let status = unsafe { ffi::weasel_rpc_listen(endpoint.as_ptr()) };
         if status != 0 {
+            self.registered
+                .store(false, std::sync::atomic::Ordering::Release);
             return Err(to_io(status));
         }
-        self.registered = true;
         Ok(())
     }
 
     /// 等待一次 `Open` 回调，将连接包装为 [`RpcStream`]（服务端侧）。
     /// tokio 取消安全：未取出的 server_conn 保留在 unbounded channel 中。
-    pub async fn accept(&mut self) -> io::Result<RpcStream> {
+    /// 并发调用经 Mutex 串行消费同一 accept 队列（与旧实例锁语义一致）。
+    pub async fn accept(&self) -> io::Result<RpcStream> {
         self.bind()?;
-        let (server_conn, inbound) = self
-            .rx
-            .recv()
-            .await
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "listener dropped"))?;
+        let (server_conn, inbound) = {
+            let mut rx = self.rx.lock().await;
+            let receiver = rx
+                .as_mut()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "listener dropped"))?;
+            receiver
+                .recv()
+                .await
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "listener dropped"))?
+        };
         Ok(RpcStream::from_server_conn(server_conn, inbound))
     }
 }
