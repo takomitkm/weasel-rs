@@ -202,28 +202,7 @@ fn build_rpc_idl() {
         "weasel_rpc_srv.h",
         "weasel_rpc_srv_s.c",
     ] {
-        let path = stub_dir.join(generated);
-        let meta = std::fs::metadata(&path).ok();
-        // 转储存根中 RPC 平台宏与过程定义附近的行，CI 日志可直接核对预处理条件。
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        let lines: Vec<&str> = content.lines().collect();
-        let hits: Vec<usize> = lines
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| {
-                l.contains("__RPC_WIN") || l.contains("WclOpen") || l.contains("WsrOpen")
-            })
-            .map(|(i, _)| i)
-            .take(10)
-            .collect();
-        for i in &hits {
-            let lo = i.saturating_sub(2);
-            let hi = (i + 3).min(lines.len());
-            for (n, l) in lines[lo..hi].iter().enumerate() {
-                println!("cargo:warning=stub {generated}:{}: {}", lo + n + 1, l);
-            }
-            println!("cargo:warning=stub {generated}: ----");
-        }
+        let meta = std::fs::metadata(stub_dir.join(generated)).ok();
         assert!(
             meta.map(|m| m.len() > 0).unwrap_or(false),
             "MIDL did not emit {generated}"
@@ -249,12 +228,6 @@ fn build_rpc_idl() {
         .flag_if_supported("/wd4267")
         .flag_if_supported("/wd4244")
         .flag_if_supported("/utf-8");
-    println!(
-        "cargo:warning=ncalrpc cc target={}",
-        build.get_compiler().path().display()
-    );
-    // SAFETY: build.rs 早期运行期，单线程，无并发读取。
-    unsafe { std::env::set_var("CC_ENABLE_DEBUG_OUTPUT", "1") };
     build.compile("weasel_rpc");
     // rpcrt4：RPC 运行时；advapi32：ConvertSidToStringSidW / 令牌查询。
     println!("cargo:rustc-link-lib=rpcrt4");
