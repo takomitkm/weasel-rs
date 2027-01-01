@@ -170,16 +170,18 @@ fn build_rpc_idl() {
         unsafe { std::env::set_var("PATH", paths) };
     }
 
-    // 每个目标架构需要自己的存根宽度：MIDL /env 默认跟随 midl.exe 的宿主（x64），
-    // 生成的 win64 存根在 i686 目标上链接缺符号。按目标 env 分目录生成 win64 / win32
-    // 两套存根，cc 只编译与 CARGO_CFG_TARGET_ARCH 匹配的一套。
-    // 文档：https://learn.microsoft.com/en-us/windows/win32/midl/-env
-    // MIDL 只认 win32|ia64|amd64|win64（/env 文档）；aarch64 属 64 位指针宽度，
-    // 与 amd64 布局一致，用 win64 存根（MIDL 无 arm64 专用 env）。
+    // 每个目标架构需要自己的存根宽度：MIDL /env 决定指针位宽与结构 packing。
+    // 文档 https://learn.microsoft.com/en-us/windows/win32/midl/-env ：
+    //   win32 | ia64 | amd64 | win64，且 **win64 的行为等同 ia64**（历史 Itanium 遗留）。
+    // 2027-01-02 CI 实证：/env win64 生成 target_arch=IA64、整文件包在
+    // `#if defined(_M_IA64)` 里，x64/arm64 的 cl 编出空翻译单元（C4206）、
+    // 0 个符号且不报错——这正是 7 个 unresolved 的根因。64 位一律用 amd64；
+    // ARM64 与 AMD64 的指针/packing 一致，依赖 amd64 存根中的 _M_ARM64 守卫
+    // （由下方架构自检硬校验，不满足就响亮失败，绝不再接受静默空 TU）。
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let stub_env = match target_arch.as_str() {
         "x86" => "win32",
-        _ => "win64",
+        _ => "amd64",
     };
     let stub_dir = out.join(stub_env);
     let _ = std::fs::create_dir_all(&stub_dir);
@@ -208,6 +210,31 @@ fn build_rpc_idl() {
             "MIDL did not emit {generated}"
         );
     }
+    // 架构硬自检：MIDL 曾静默生成错架构存根（/env win64 == ia64，整文件被
+    // `#if defined(_M_IA64)` 覆盖，目标 cl 下编译成空 TU、0 符号且无错误）。
+    // 这里要求生成文件确实包含目标架构的守卫宏，错配立即响亮失败。
+    let arch_guard = match target_arch.as_str() {
+        "x86" => "_M_IX86",
+        // ARM64 走 amd64 存根：要求守卫确实覆盖 _M_ARM64，否则 arm64 又会空 TU。
+        "aarch64" => "_M_ARM64",
+        _ => "_M_AMD64",
+    };
+    for generated in ["weasel_rpc_c.c", "weasel_rpc_srv_s.c"] {
+        let text =
+            String::from_utf8_lossy(&std::fs::read(stub_dir.join(generated)).unwrap_or_default())
+                .into_owned();
+        let banner = text
+            .lines()
+            .find(|line| line.contains("env="))
+            .unwrap_or("<no banner>")
+            .trim()
+            .to_owned();
+        assert!(
+            text.contains(arch_guard),
+            "MIDL stub {generated} lacks {arch_guard} for target {target_arch} \
+             (silent empty translation unit); MIDL banner: {banner}"
+        );
+    }
 
     // 诊断（2027-01-02 CI 实证）：x64 构建里 cl 对 out/win64/weasel_rpc_c.c 报
     // C4206「translation unit is empty」——文件存在且非空，但全部代码被某个
@@ -222,7 +249,12 @@ fn build_rpc_idl() {
 
     // 公共编译开关：/W1 + 抑制 MIDL 存根里的良性警告 + UTF-8 源码。
     let common_flags = ["/W1", "/wd4100", "/wd4189", "/wd4267", "/wd4244", "/utf-8"];
-    let rpc_macro = format!("__RPC_{}__", stub_env.to_uppercase());
+    // rpcndr.h 的平台宏只有 WIN32/WIN64 两族；与 /env 取值（win32|amd64）不同名。
+    let rpc_macro = if stub_env == "win32" {
+        "__RPC_WIN32__"
+    } else {
+        "__RPC_WIN64__"
+    };
 
     // 拆成两个静态库：MIDL 存根（weasel_rpc_stubs）与手写 SEH 适配层（weasel_rpc_shim）。
     // 单库时链接期只见适配层 TU 的符号，存根成员全部 unresolved（Wcl* / *_s_ifspec）；
