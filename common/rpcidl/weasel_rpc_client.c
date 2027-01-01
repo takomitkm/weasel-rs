@@ -1,5 +1,10 @@
 /* weasel_rpc_client.c -- ncalrpc 客户端：字符串绑定 + Wcl* 存根的 SEH 安全封装。
  *
+ * 每条连接持有两个 context handle：conn_data（Send/Close）与 conn_notify（Receive 长轮询）。
+ * 分开是为了让 Receive 的 1 s 轮询不队头阻塞按键 Send（[context_handle] 默认按句柄串行化）。
+ * 授权结果经 WsrOpen 的 [out] status、EOF 经 WsrReceive 的 [out] closed 返回；本层只把
+ * NDR 边界/传输异常（EXCEPTION_RPC）转成整数状态。
+ *
  * 文档：
  * - RpcStringBindingComposeW / RpcBindingFromStringBindingW / RpcBindingSetAuthInfoExW：
  *   https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-rpcstringbindingcomposew
@@ -25,17 +30,11 @@
 #include <stdlib.h>
 #include "weasel_rpc.h"
 
-#ifndef WEASEL_APP_CONNECTION_CLOSED
-#define WEASEL_APP_CONNECTION_CLOSED 0x80004004L
-#endif
+/* MIDL 存根的分配器（midl_user_* / MIDL_user_*）统一在 weasel_rpc_server.c 定义；
+ * 两个 TU 链入同一静态库，客户端存根引用的分配器符号因此也解析，且不重复定义。 */
 
-/* 客户端存根接口向量（weasel_rpc_c.c）。 */
-extern RPC_IF_HANDLE WeaselRpc_v1_0_c_ifspec;
-/* 注意：MIDL 存根的分配器（midl_user_* 与 MIDL_user_* 两种大小写拼写）统一在
- * weasel_rpc_server.c 中定义。两个 TU 链入同一静态库，客户端存根引用的分配器符号
- * 因此也得到解析，且不会出现重复定义。
- * 文档：https://learn.microsoft.com/en-us/windows/win32/rpc/server-stub-memory-management */
-
+/* 捕获 MIDL 存根的 SEH 异常（NDR 校验 RPC_X_* / 传输失败）转成整数 RPC_STATUS。
+ * 服务端 manager 的授权/EOF 走 [out] 参数，不经此路径。 */
 #define WRAP_RPC(expr) do {                                                       \
     __try { (expr); st = RPC_S_OK; }                                              \
     __except (GetExceptionCode() == EXCEPTION_RPC ? EXCEPTION_EXECUTE_HANDLER     \
@@ -85,23 +84,37 @@ void weasel_rpc_free_binding(unsigned long long binding) {
     }
 }
 
-/* 打开 context handle（服务端登记连接并按 endpoint 路由到 accept 队列）。 */
+/* 打开连接（返回两个句柄的整数值 + 服务端自报 PID）。
+ * open_status 输出服务端授权结果（0 成功）；返回值为 RPC 传输层状态。 */
 int weasel_rpc_open(unsigned long long binding, const unsigned short * endpoint,
-                    unsigned long long * conn_out, unsigned int * server_pid_out) {
+                    unsigned long long * conn_data_out, unsigned long long * conn_notify_out,
+                    unsigned int * server_pid_out, unsigned long * open_status_out) {
     RPC_STATUS st = RPC_S_OK;
-    PWEASEL_CONN conn = NULL;
-    unsigned long pid = 0;
-    WRAP_RPC(WeaselRpc_WclOpen(
-        (handle_t)(UINT_PTR)binding, (wchar_t (*)[256])endpoint, &conn));
-    if (st == RPC_S_OK) {
-        WRAP_RPC(WeaselRpc_WclQueryServerPid((handle_t)(UINT_PTR)binding, &pid));
-    }
+    PWEASEL_CONN data = NULL, notify = NULL;
+    unsigned long open_status = 0, pid = 0;
+    WRAP_RPC(WeaselRpc_WclOpen((handle_t)(UINT_PTR)binding, (wchar_t (*)[256])endpoint,
+                               &data, &notify, &open_status));
     if (st != RPC_S_OK) return (int)st;
-    *conn_out = (unsigned long long)(UINT_PTR)conn;
+    if (open_status != 0) {
+        /* 授权被拒：服务端不会登记连接，客户端不持有效句柄，无需 Close。 */
+        *open_status_out = open_status;
+        return 0;
+    }
+    WRAP_RPC(WeaselRpc_WclQueryServerPid((handle_t)(UINT_PTR)binding, &pid));
+    if (st != RPC_S_OK) {
+        /* 传输失败：句柄可能已在服务端失效，尽力关闭数据向句柄。 */
+        PWEASEL_CONN d = data;
+        WeaselRpc_WclClose(&d);
+        return (int)st;
+    }
+    *conn_data_out = (unsigned long long)(UINT_PTR)data;
+    *conn_notify_out = (unsigned long long)(UINT_PTR)notify;
     *server_pid_out = pid;
+    *open_status_out = 0;
     return 0;
 }
 
+/* 关闭一个句柄（对 data / notify 各调用一次）。 */
 int weasel_rpc_close(unsigned long long conn) {
     RPC_STATUS st = RPC_S_OK;
     if (conn) {
@@ -111,21 +124,20 @@ int weasel_rpc_close(unsigned long long conn) {
     return (int)st;
 }
 
-/* 客户端 -> 服务端一帧。 */
-int weasel_rpc_send(unsigned long long binding, unsigned long long conn,
-                    const unsigned char * data, unsigned long len) {
+/* 客户端 -> 服务端一帧（走数据向句柄）。 */
+int weasel_rpc_send(unsigned long long conn_data, const unsigned char * data, unsigned long len) {
     RPC_STATUS st;
-    (void)binding;
-    WRAP_RPC(WeaselRpc_WclSend((PWEASEL_CONN)(UINT_PTR)conn, len, (unsigned char *)data));
+    WRAP_RPC(WeaselRpc_WclSend((PWEASEL_CONN)(UINT_PTR)conn_data, len, (unsigned char *)data));
     return (int)st;
 }
 
-/* 阻塞取服务端推送（最长约 1 s 切片；EOF 时返回 WEASEL_APP_CONNECTION_CLOSED）。 */
-int weasel_rpc_receive(unsigned long long binding, unsigned long long conn,
-                       unsigned char * data, unsigned long * inout_len) {
+/* 从通知向句柄取服务端推送。返回 0 且 *eof==1 表示连接结束；
+ * 返回 0 且 *eof==0 时 *inout_len 为可用字节数（0 = 1 s 内无数据，应继续轮询）。 */
+int weasel_rpc_receive(unsigned long long conn_notify, unsigned char * data,
+                       unsigned long * inout_len, unsigned long * eof_out) {
     RPC_STATUS st;
-    (void)binding;
-    WRAP_RPC(WeaselRpc_WclReceive((PWEASEL_CONN)(UINT_PTR)conn, data, inout_len));
+    *eof_out = 0;
+    WRAP_RPC(WeaselRpc_WclReceive((PWEASEL_CONN)(UINT_PTR)conn_notify, data, inout_len, eof_out));
     return (int)st;
 }
 

@@ -1,10 +1,7 @@
-//! 通过真实 Named Pipe 验证连接准入与空闲回收行为，对应规约 `Admission.tla`。
+//! 通过真实 ncalrpc 连接验证准入与空闲回收行为，对应规约 `Admission.tla`。
 
-use tokio::{
-    net::windows::named_pipe::{ClientOptions, NamedPipeClient},
-    runtime::Builder,
-};
-use weasel_common::input::{Sender, TipId, proto::server_frame::Body};
+use tokio::runtime::Builder;
+use weasel_common::{input::{Sender, TipId, proto::server_frame::Body}, ncalrpc::RpcStream};
 use weasel_ipc_core::{
     message::{Attach, Progress},
     server::Limits,
@@ -16,11 +13,11 @@ use crate::renderer_bridge::RendererPublisher;
 const LIMIT: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_millis(5);
 
-async fn open(name: &str) -> NamedPipeClient {
+async fn open(name: &str) -> RpcStream {
     let opened = async {
         loop {
-            match ClientOptions::new().open(name) {
-                Ok(pipe) => return pipe,
+            match RpcStream::connect(name) {
+                Ok(stream) => return stream,
                 Err(_) => tokio::time::sleep(RETRY_DELAY).await,
             }
         }
@@ -29,7 +26,7 @@ async fn open(name: &str) -> NamedPipeClient {
 }
 
 async fn write_message(
-    pipe: &mut NamedPipeClient,
+    pipe: &mut RpcStream,
     message: ToServer,
     tip: Option<TipId>,
     focused: bool,
@@ -47,22 +44,22 @@ fn attach() -> ToServer {
     })
 }
 
-async fn attached(name: &str) -> NamedPipeClient {
+async fn attached(name: &str) -> RpcStream {
     attached_as(name, None).await
 }
 
-async fn attached_as(name: &str, tip: Option<TipId>) -> NamedPipeClient {
+async fn attached_as(name: &str, tip: Option<TipId>) -> RpcStream {
     let mut pipe = open(name).await;
     write_message(&mut pipe, attach(), tip, true).await;
     pipe
 }
 
-async fn is_closed(pipe: &mut NamedPipeClient) -> bool {
+async fn is_closed(pipe: &mut RpcStream) -> bool {
     let read = timeout(LIMIT, data_frame::read(pipe)).await;
     matches!(read.expect("应当断开"), Ok(None) | Err(_))
 }
 
-async fn is_overloaded(pipe: &mut NamedPipeClient) -> bool {
+async fn is_overloaded(pipe: &mut RpcStream) -> bool {
     let read = timeout(LIMIT, data_frame::read(pipe)).await;
     let Ok(Some(bytes)) = read.expect("应当得到答复") else {
         return false;
@@ -157,7 +154,7 @@ fn a_tip_replaces_its_own_connection_before_learning_its_session() {
 fn a_tip_is_told_that_its_work_is_still_queued() {
     run("busy", 1, async |name, hub| {
         let mut pipe = attached(name).await;
-        let is_busy = async |pipe: &mut NamedPipeClient, limit| {
+        let is_busy = async |pipe: &mut RpcStream, limit| {
             let read = timeout(limit, data_frame::read(pipe)).await.ok()?;
             let frame = ServerFrame::decode(read.ok()??.as_slice()).ok()?;
             Some(matches!(frame.body, Some(Body::Busy(_))))

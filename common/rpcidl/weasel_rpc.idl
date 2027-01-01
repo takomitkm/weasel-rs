@@ -1,19 +1,18 @@
 /* weasel_rpc.idl -- 客户端存根侧 MIDL 接口（Wcl* 函数名）。
  *
  * 为什么拆成两份 IDL（本文件 = 客户端存根；weasel_rpc_srv.idl = 服务端 manager）：
- * weasel-rs 每个进程同时是 RPC 客户端与服务端（server 进程对外提供服务端接口，
- * 同时对 broker / renderer 发起客户端调用）。MIDL 对同一接口的 client stub 函数与
- * 你手写的 server manager 使用完全相同的函数名（interface_Function），因此把
- * weasel_rpc_c.c 与 weasel_rpc_s.c 链进同一个二进制会产生重复符号。
- * 解决办法：两份内容等价的 IDL，共用同一个 uuid 与 version（保证 wire 兼容），
- * 但用不同的 interface 名与函数名，从而让客户端存根符号（Wcl*）与服务端 manager
- * 符号（Wsr*）互不冲突。函数名不上线（wire 只认 uuid/version/opnum/参数类型），
- * 因此两端仍可互通。
+ * weasel-rs 每个进程同时是 RPC 客户端与服务端。MIDL 对同一接口的 client stub 函数与
+ * 手写 server manager 使用完全相同的符号名（interface_Function），把 weasel_rpc_c.c 与
+ * weasel_rpc_srv_s.c 链进同一个二进制会重复符号。两份内容等价的 IDL 共用同一 uuid 与
+ * version（wire 兼容），仅 interface 名与函数名不同，因此符号不冲突且仍可互通
+ * （函数名不上线，wire 只认 uuid/version/opnum/参数类型）。
  *
- * 构建（Windows，MSVC + Windows SDK）：
- *   midl /nologo /target NT62 /notlb /out <outdir> weasel_rpc.idl
- * 生成 weasel_rpc.h / weasel_rpc_c.c（客户端存根）。服务端存根由 weasel_rpc_srv.idl 生成。
- * /target NT62 等效 /Oicf /error all /robust /protocol all。
+ * 控制流不用 RpcRaiseException：服务端授权结果与 EOF 通过 [out] status / closed 返回，
+ * 只依赖两点有文档保证的异常：
+ * - NDR 引擎的边界与句柄校验（/robust，RPC_X_* 以 EXCEPTION_RPC 送达客户端）；
+ * - 传输失败（服务端进程消失）同样以 EXCEPTION_RPC 送达。
+ * 这两类都在 weasel_rpc_client.c 的 __except 中被捕获并转成整数状态，stable Rust 因此
+ * 不会直接面对 SEH。应用层错误码跨进程传播的语义在不同 RPC 版本上差异较大，不依赖。
  * 文档：https://learn.microsoft.com/en-us/windows/win32/rpc/generating-the-stub-files
  *       https://learn.microsoft.com/en-us/windows/win32/midl/ncalrpc
  *       https://learn.microsoft.com/en-us/windows/win32/midl/endpoint
@@ -25,43 +24,57 @@
 ]
 interface WeaselRpc
 {
-    /* 与 common/src/data_frame.rs 的 MAX_FRAME_SIZE 保持一致（1 MiB）。 */
+    /* 与 common/src/data_frame.rs 的 MAX_FRAME_SIZE 一致（1 MiB）。 */
     const unsigned long WEASEL_RPC_MAX_FRAME = 1048576;
 
-    /* [context_handle] 的 type-definition 形态会隐式声明 PWEASEL_CONN_rundown，
+    /* [context_handle] 的 type-definition 形态隐式声明 PWEASEL_CONN_rundown，
      * 服务端必须实现；命名规则 = 类型名 + "_rundown"。
      * 文档：https://learn.microsoft.com/en-us/windows/win32/midl/context-handle
      *       https://learn.microsoft.com/en-us/windows/win32/rpc/server-context-run-down-routine */
     typedef [context_handle] void * PWEASEL_CONN;
     typedef [ref] PWEASEL_CONN * PWEASEL_CONN_REF;
 
+    /* 建立一条逻辑连接。客户端传入自己拨号的 endpoint 名（用于服务端 per-endpoint 策略
+     * 与 accept 路由；RPC_CALL_LOCAL_ADDRESS_V1 不暴露 ncalrpc endpoint 名，见模块文档）。
+     * 返回两个 context handle：数据向（Send/Close）与通知向（Receive）。
+     * 分开是为了让 Receive 的长轮询不队头阻塞按键 Send——[context_handle] 默认按句柄串行化。
+     * status = 0 成功；非 0 为拒绝原因（授权失败 / 服务端资源不足）。 */
     void WclOpen(
         [in] handle_t hBinding,
         [in, string] wchar_t endpoint[256],
-        [out] PWEASEL_CONN_REF pConn
+        [out] PWEASEL_CONN_REF pConnData,
+        [out] PWEASEL_CONN_REF pConnNotify,
+        [out] unsigned long * status
         );
 
+    /* 释放一个句柄引用；每条连接对两个句柄各调用一次。 */
     void WclClose(
         [in, out] PWEASEL_CONN_REF pConn
         );
 
+    /* 客户端 -> 服务端一帧。 */
     void WclSend(
-        [in] PWEASEL_CONN pConn,
+        [in] PWEASEL_CONN pConnData,
         [in, range(0, WEASEL_RPC_MAX_FRAME)] unsigned long cb,
         [in, size_is(cb)] unsigned char buf[]
         );
 
+    /* 长轮询取服务端推送：closed=1 表示连接已结束（EOF）；否则 cb 为可用字节数
+     * （0 表示 1 s 内无数据，调用方应继续轮询）。 */
     void WclReceive(
-        [in] PWEASEL_CONN pConn,
+        [in] PWEASEL_CONN pConnNotify,
         [out, size_is(,*pcb)] unsigned char buf[],
-        [in, out] unsigned long * pcb
+        [in, out] unsigned long * pcb,
+        [out] unsigned long * closed
         );
 
+    /* 服务端自报 PID（弱校验，见 ncalrpc.rs 的 TODO(RPC-GAP) 说明）。 */
     void WclQueryServerPid(
         [in] handle_t hBinding,
         [out] unsigned long * pid
         );
 
+    /* 端点存活探测（只读、幂等、重试安全）。 */
     void WclPing(
         [in] handle_t hBinding
         );

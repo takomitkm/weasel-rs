@@ -109,10 +109,11 @@ fn test_paths() -> RuntimePaths {
 
 #[test]
 fn concurrent_queries_and_role_restrictions() {
-    let pipe = weasel_common::windows_security::RuntimeIdentity::current()
-        .unwrap()
-        .pipe_name(&format!("settings-test-{}", std::process::id()))
-        .unwrap();
+    let pipe = weasel_common::ncalrpc::endpoint_name(&format!(
+        "settings-test-{}",
+        std::process::id()
+    ))
+    .unwrap();
     let paths = test_paths();
     let service = SettingsService::start_on(
         pipe.clone(),
@@ -194,10 +195,11 @@ fn concurrent_queries_and_role_restrictions() {
 
 #[test]
 fn refresh_reloads_from_disk_without_publishing() {
-    let pipe = weasel_common::windows_security::RuntimeIdentity::current()
-        .unwrap()
-        .pipe_name(&format!("settings-refresh-test-{}", std::process::id()))
-        .unwrap();
+    let pipe = weasel_common::ncalrpc::endpoint_name(&format!(
+        "settings-refresh-test-{}",
+        std::process::id()
+    ))
+    .unwrap();
     let paths = test_paths();
     let custom = paths.user_data.join("weasel.custom.json");
     let _ = std::fs::remove_file(&custom);

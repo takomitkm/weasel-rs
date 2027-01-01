@@ -3,17 +3,27 @@
  * 命名规则：MIDL 生成的服务端存根调用 manager 时使用 `接口名_过程名`，因此本文件的
  * manager 必须带 WeaselRpcSrv_ 前缀（客户端 TU 同理使用 WeaselRpc_Wcl*）。
  *
- * 微软文档依据（均于 2027-01-01 核验 HTTP 200，完整索引见 common/src/ncalrpc.rs）：
- * - RpcServerUseProtseqEpW（端点注册；冲突返回 RPC_S_DUPLICATE_ENDPOINT）：
+ * 生命周期（本文件的核心正确性约束，详见 weasel_rpc_conn.h）：
+ * - context handle 指向 WeaselHandle（不透明小对象），其 conn 指针只在本服务端进程有效，
+ *   且由 rundown / WsrClose 释放。Rust 服务端不持裸指针，只持 conn->id 令牌（槽位+generation），
+ *   对端先关闭时过期令牌查不到，绝不 use-after-free。
+ * - 一条逻辑连接两个句柄（数据向 / 通知向），共享一个 WeaselServerConn；refs 归零才释放 conn。
+ *   两个句柄是**不同的不透明值**，因此 [context_handle] 的按句柄串行化不会让 Receive 长轮询
+ *   队头阻塞按键 Send。
+ *
+ * 控制流不用 RpcRaiseException：授权结果经 [out] status、EOF 经 [out] closed 返回。
+ * 只有两类异常仍会跨进程到达客户端：/robust 的 NDR 边界/句柄校验（RPC_X_*）与传输失败，
+ * 二者都以 EXCEPTION_RPC 送达，被 weasel_rpc_client.c 的 __except 捕获转成整数状态。
+ *
+ * 微软文档依据（2027-01-01 核验 HTTP 200，完整索引见 common/src/ncalrpc.rs）：
+ * - RpcServerUseProtseqEpW / RpcServerRegisterIfEx / 安全回调：
  *   https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-rpcserveruseprotseqepw
- * - RpcServerRegisterIfEx（安全回调 + RPC_IF_ALLOW_SECURE_ONLY | RPC_IF_AUTOLISTEN）：
  *   https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-rpcserverregisterifex
- * - 不使用端点安全描述符（"Do Not Use Endpoint Security"）：
+ * - 不使用端点安全描述符：
  *   https://learn.microsoft.com/en-us/windows/win32/rpc/writing-a-secure-rpc-client-or-server
- * - RPC_CALL_ATTRIBUTES_V2 + RPC_QUERY_CLIENT_PID（仅 ncalrpc 支持）：
- *   https://learn.microsoft.com/en-us/windows/win32/api/rpcasync/nf-rpcasync-rpcserverinqcallattributesa
+ * - RPC_QUERY_CLIENT_PID（仅 ncalrpc）：
  *   https://learn.microsoft.com/en-us/windows/win32/api/rpcasync/ns-rpcasync-rpc_call_attributes_v2_a
- * - context_handle / rundown / [out] size_is(,*pcb) 的服务端内存管理契约：
+ * - context_handle / rundown / 服务端内存：
  *   https://learn.microsoft.com/en-us/windows/win32/midl/context-handle
  *   https://learn.microsoft.com/en-us/windows/win32/rpc/server-context-run-down-routine
  *   https://learn.microsoft.com/en-us/windows/win32/rpc/server-stub-memory-management
@@ -30,30 +40,26 @@
 #include <rpcndr.h>
 #include <rpcdce.h>
 #include <rpcasync.h>
+#include <sddl.h> /* ConvertSidToStringSidW */
 #include <stdlib.h>
 #include <string.h>
 #include "weasel_rpc_srv.h"
 #include "weasel_rpc_conn.h"
 
-#ifndef WEASEL_APP_CONNECTION_CLOSED
-#define WEASEL_APP_CONNECTION_CLOSED 0x80004004L /* E_ABORT */
-#endif
-#ifndef WEASEL_APP_ACCESS_DENIED
-#define WEASEL_APP_ACCESS_DENIED 0x80070005L /* E_ACCESSDENIED */
-#endif
-
 /* ---- 回调进 Rust 服务端（实现于 common/src/ncalrpc.rs）-------------------
- * endpoint 为 [string] wchar_t 数组参数（固定 256 容量，/robust 保证 NUL 结尾）。 */
-extern void weasel_rpc_on_open(wchar_t (*endpoint)[256],
-                               unsigned long long server_conn, unsigned long client_pid);
-extern void weasel_rpc_on_client_bytes(unsigned long long server_conn,
+ * 返回 1 = 允许并已按 id 登记 (入站通道, accept 队列)；0 = 拒绝（endpoint 未监听 / SID 不在白名单）。
+ * sid 为调用方令牌用户 SID 的 UTF-16 规范串；endpoint 为客户端拨号名，用于 per-endpoint 策略。 */
+extern int weasel_rpc_on_open(wchar_t (*endpoint)[256],
+                              unsigned long long id,
+                              unsigned long client_pid,
+                              const unsigned short * sid);
+extern void weasel_rpc_on_client_bytes(unsigned long long id,
                                        const unsigned char * data, unsigned long len);
-extern void weasel_rpc_on_client_close(unsigned long long server_conn);
+extern void weasel_rpc_on_client_close(unsigned long long id);
 
 /* ---- midl_user_allocate / free（服务端存根的 NDR 内存钩子）---------------
- * MIDL 默认引用小写 `midl_user_*`，部分版本 / 头文件也声明大写 `MIDL_user_*`；
- * 两种拼写都定义在本 TU（服务端总被链入），客户端存根引用的分配器符号因此一并解析，
- * 且不会出现重复定义。若不定义，rpcrt4.dll 的默认实现也会接管，但我们会丢失堆归属控制。
+ * 只定义小写 midl_user_*：MIDL 生成的存根引用它，且 SDK 头把大写 MIDL_user_* 定义为
+ * 小写的别名，两者同时定义会重复定义。本 TU 定义后，同库链入的客户端存根符号一并解析。
  * 文档：https://learn.microsoft.com/en-us/windows/win32/rpc/server-stub-memory-management */
 void __RPC_FAR * __RPC_USER midl_user_allocate(size_t len) {
     return HeapAlloc(GetProcessHeap(), 0, len ? len : 1);
@@ -61,47 +67,72 @@ void __RPC_FAR * __RPC_USER midl_user_allocate(size_t len) {
 void __RPC_USER midl_user_free(void __RPC_FAR * ptr) {
     if (ptr) HeapFree(GetProcessHeap(), 0, ptr);
 }
-void __RPC_FAR * __RPC_USER MIDL_user_allocate(size_t len) {
-    return HeapAlloc(GetProcessHeap(), 0, len ? len : 1);
-}
-void __RPC_USER MIDL_user_free(void __RPC_FAR * ptr) {
-    if (ptr) HeapFree(GetProcessHeap(), 0, ptr);
+
+/* 端点访问控制分工（多 endpoint 同进程时策略必须 per-endpoint，不能用进程级全局 SID 表）：
+ * - 安全回调只做粗过滤（已认证、非 null session、PKT_PRIVACY）；回调不逐调用执行。
+ * - per-endpoint SID 白名单在 WsrOpen 内经 weasel_rpc_on_open 由 Rust 判定。
+ *   https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-rpcserverregisterifex */
+
+/* ---- id 表：把 conn 指针封装成可验证令牌 -------------------------------- */
+#define WEASEL_CONN_TABLE_SIZE 4096
+typedef struct WeaselConnSlot {
+    WeaselServerConn * conn; /* NULL = 空闲或已释放 */
+    unsigned long generation; /* id 低 32 位；每次占用递增，杜绝 ABA 复用 */
+} WeaselConnSlot;
+
+static WeaselConnSlot g_table[WEASEL_CONN_TABLE_SIZE];
+static CRITICAL_SECTION g_table_lock;
+static INIT_ONCE g_table_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK table_init(PINIT_ONCE once, PVOID param, PVOID * ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_table_lock);
+    return TRUE;
 }
 
-/* ---- 端点安全：允许的 SID 白名单 ---------------------------------------- */
-static WCHAR * g_allowed_sids = NULL;
-
-int weasel_rpc_set_allowed_sids(const unsigned short * sids, int count) {
-    free(g_allowed_sids);
-    g_allowed_sids = NULL;
-    if (!sids || count <= 0) return 0;
-    size_t total = 1;
-    for (int i = 0; i < count; i++)
-        total += wcslen((const WCHAR *)(sids + (size_t)i * 128)) + 1;
-    g_allowed_sids = (WCHAR *)calloc(total, sizeof(WCHAR));
-    if (!g_allowed_sids) return 0;
-    for (int i = 0; i < count; i++) {
-        const WCHAR * s = (const WCHAR *)(sids + (size_t)i * 128);
-        if (g_allowed_sids[0]) wcscat_s(g_allowed_sids, total, L";");
-        wcscat_s(g_allowed_sids, total, s);
+/* 分配一个 id 并登记 conn；表满返回 0。 */
+static unsigned long long table_add(WeaselServerConn * c) {
+    InitOnceExecuteOnce(&g_table_once, table_init, NULL, NULL);
+    EnterCriticalSection(&g_table_lock);
+    unsigned long long id = 0;
+    for (unsigned long slot = 0; slot < WEASEL_CONN_TABLE_SIZE; slot++) {
+        if (g_table[slot].conn == NULL) {
+            g_table[slot].generation++;
+            g_table[slot].conn = c;
+            c->slot = slot;
+            c->id = ((unsigned long long)slot << 32) | (unsigned long)g_table[slot].generation;
+            id = c->id;
+            break;
+        }
     }
-    return 1;
+    LeaveCriticalSection(&g_table_lock);
+    return id;
 }
 
-static BOOL sid_allowed(const WCHAR * sid) {
-    if (!g_allowed_sids || !sid) return FALSE;
-    WCHAR * copy = _wcsdup(g_allowed_sids);
-    if (!copy) return FALSE;
-    BOOL ok = FALSE;
-    WCHAR * ctx = NULL;
-    for (WCHAR * tok = wcstok_s(copy, L";", &ctx); tok; tok = wcstok_s(NULL, L";", &ctx))
-        if (_wcsicmp(tok, sid) == 0) { ok = TRUE; break; }
-    free(copy);
-    return ok;
+/* 凭 id 取回 conn；已失效（槽位空或 generation 不符）返回 NULL。 */
+static WeaselServerConn * table_lookup(unsigned long long id) {
+    if (id == 0) return NULL;
+    unsigned long slot = (unsigned long)(id >> 32);
+    unsigned long gen = (unsigned long)(id & 0xFFFFFFFF);
+    if (slot >= WEASEL_CONN_TABLE_SIZE) return NULL;
+    WeaselServerConn * c = NULL;
+    InitOnceExecuteOnce(&g_table_once, table_init, NULL, NULL);
+    EnterCriticalSection(&g_table_lock);
+    if (g_table[slot].conn && g_table[slot].generation == gen) c = g_table[slot].conn;
+    LeaveCriticalSection(&g_table_lock);
+    return c;
 }
 
-/* RPC_IF_CALLBACK_FN 必须以 RPC_ENTRY 声明（RpcServerRegisterIfEx Remarks）。
- * 回调非逐调用执行，只做认证级别 + NullSession 粗过滤；SID 白名单在 Open 中逐连接核对。 */
+/* 从表中摘除（置空槽位，generation 保留使旧 id 永久失配）。 */
+static void table_remove(WeaselServerConn * c) {
+    if (!c || c->slot >= WEASEL_CONN_TABLE_SIZE) return;
+    InitOnceExecuteOnce(&g_table_once, table_init, NULL, NULL);
+    EnterCriticalSection(&g_table_lock);
+    if (g_table[c->slot].conn == c) g_table[c->slot].conn = NULL;
+    LeaveCriticalSection(&g_table_lock);
+}
+
+/* RPC_IF_CALLBACK_FN 必须以 RPC_ENTRY 声明（RpcServerRegisterIfEx Remarks）。 */
 static RPC_STATUS RPC_ENTRY weasel_rpc_security_cb(RPC_BINDING_HANDLE binding, void * arg) {
     (void)arg;
     RPC_CALL_ATTRIBUTES_V2_W attrs;
@@ -115,8 +146,7 @@ static RPC_STATUS RPC_ENTRY weasel_rpc_security_cb(RPC_BINDING_HANDLE binding, v
     return RPC_S_OK;
 }
 
-/* 采集当前调用的客户端 PID 与令牌用户 SID。
- * ClientPID 仅 ncalrpc 支持，替代旧 GetNamedPipeClientProcessId。 */
+/* 采集当前调用的客户端 PID 与令牌用户 SID（ClientPID 仅 ncalrpc，替代 GetNamedPipeClientProcessId）。 */
 static int call_identity(unsigned long * pid, unsigned short * sid_out, unsigned long cap) {
     RPC_CALL_ATTRIBUTES_V2_W attrs;
     ZeroMemory(&attrs, sizeof(attrs));
@@ -154,100 +184,158 @@ static int call_identity(unsigned long * pid, unsigned short * sid_out, unsigned
 }
 
 /* ---- 端点生命周期 -------------------------------------------------------
- * 单进程多端点：每次 listen 复用同一接口向量（RPC 允许同一 ifspec 注册多次，
- * RpcServerUnregisterIfEx 带 FullUnregister=1 会在全部注销后停止服务）。
- * TODO(RPC-GAP: multi-endpoint-teardown): 端点计数由 Rust 侧持有；若同进程需要
- * 独立注销单个端点，需要 per-endpoint 的 ifspec 副本（同一 uuid 下重复注册即
- * 返回 RPC_S_DUPLICATE_ENDPOINT），微软未提供端点粒度的注销接口。 */
-int weasel_rpc_listen(const unsigned short * endpoint, const unsigned short * sid_list, int sid_count) {
+ * 单进程多端点：每次 listen 复用同一接口向量（重复注册返回 RPC_S_ALREADY_REGISTERED）。
+ * TODO(RPC-GAP: multi-endpoint-teardown): 微软无端点粒度注销，stop_listening 为进程级。
+ * Rust 侧 PipeListener::drop 因此不调用它，交给进程退出（weasel-rs 每进程实际只保留一个服务端）。 */
+int weasel_rpc_listen(const unsigned short * endpoint) {
     RPC_STATUS st = RpcServerUseProtseqEpW(
         (RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT, (RPC_WSTR)endpoint, NULL);
     if (st != RPC_S_OK) return (int)st;
-    if (!weasel_rpc_set_allowed_sids(sid_list, sid_count)) return (int)RPC_S_OUT_OF_MEMORY;
     st = RpcServerRegisterIfEx(
         WeaselRpcSrv_v1_0_s_ifspec, NULL, NULL,
         RPC_IF_ALLOW_SECURE_ONLY | RPC_IF_AUTOLISTEN,
         RPC_C_LISTEN_MAX_CALLS_DEFAULT,
         weasel_rpc_security_cb);
-    if (st == RPC_S_ALREADY_REGISTERED) return 0; /* 同进程第二个端点复用已注册接口 */
+    if (st == RPC_S_ALREADY_REGISTERED) return 0;
     if (st != RPC_S_OK) return (int)st;
     return 0;
 }
 
 void weasel_rpc_stop_listening(void) {
     RpcServerUnregisterIfEx(WeaselRpcSrv_v1_0_s_ifspec, NULL, 0);
-    free(g_allowed_sids);
-    g_allowed_sids = NULL;
 }
 
-/* ---- MIDL manager 实现 -------------------------------------------------- */
-
-void WeaselRpcSrv_WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256], PWEASEL_CONN_REF pConn) {
-    (void)hBinding;
-    WeaselServerConn * c = (WeaselServerConn *)calloc(1, sizeof(*c));
-    if (!c) RpcRaiseException(ERROR_NOT_ENOUGH_MEMORY);
-    InitializeCriticalSection(&c->lock);
-    InitializeConditionVariable(&c->ready);
-    c->queue = (unsigned char *)malloc(WEASEL_RPC_INIT_CAPACITY);
-    if (!c->queue) {
-        DeleteCriticalSection(&c->lock);
-        free(c);
-        RpcRaiseException(ERROR_NOT_ENOUGH_MEMORY);
-    }
-    c->capacity = WEASEL_RPC_INIT_CAPACITY;
-    unsigned long pid = 0;
-    if (!call_identity(&pid, c->client_sid, 128) || !sid_allowed((const WCHAR *)c->client_sid)) {
-        free(c->queue);
-        DeleteCriticalSection(&c->lock);
-        free(c);
-        RpcRaiseException(WEASEL_APP_ACCESS_DENIED);
-    }
-    c->client_pid = pid;
-    *pConn = (PWEASEL_CONN)c;
-    weasel_rpc_on_open(endpoint, (unsigned long long)(UINT_PTR)c, pid);
-}
-
-/* rundown：命名规则 = context handle 类型名 + "_rundown"。客户端进程死亡 /
- * 断连时 runtime 对本连接打开的每个 context handle 调用；内存只在这里释放，
- * 因此 Rust 侧主动断开只标记 closed，不 free（避免悬垂指针）。 */
-void __RPC_USER PWEASEL_CONN_rundown(PWEASEL_CONN h) {
-    WeaselServerConn * c = (WeaselServerConn *)h;
-    if (!c) return;
-    weasel_rpc_on_client_close((unsigned long long)(UINT_PTR)c);
+/* ---- 引用计数与释放（refs 归零释放 conn；单句柄释放 WeaselHandle）-------- */
+/* 持 c->lock 递减 refs；返回是否应释放 conn。 */
+static int conn_release(WeaselServerConn * c) {
     EnterCriticalSection(&c->lock);
     c->closed = 1;
     WakeAllConditionVariable(&c->ready);
+    int should_free = (--c->refs <= 0);
     LeaveCriticalSection(&c->lock);
+    return should_free;
+}
+
+/* conn 的唯一点释放：先从表摘除（旧 id 失配），再销毁资源。 */
+static void conn_destroy(WeaselServerConn * c) {
+    table_remove(c);
     free(c->queue);
     c->queue = NULL;
     DeleteCriticalSection(&c->lock);
     free(c);
 }
 
-void WeaselRpcSrv_WsrClose(PWEASEL_CONN_REF pConn) {
-    PWEASEL_CONN h = *pConn;
-    if (h) {
-        /* 正常关闭同样走 rundown 语义（释放内存），然后置 NULL。 */
-        PWEASEL_CONN_rundown(h);
-        *pConn = NULL;
+/* ---- MIDL manager 实现 -------------------------------------------------- */
+
+void WeaselRpcSrv_WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
+                          PWEASEL_CONN_REF pConnData, PWEASEL_CONN_REF pConnNotify,
+                          unsigned long * status) {
+    (void)hBinding;
+    *status = 0;
+    *pConnData = NULL;
+    *pConnNotify = NULL;
+
+    WeaselServerConn * c = (WeaselServerConn *)calloc(1, sizeof(*c));
+    if (!c) { *status = ERROR_NOT_ENOUGH_MEMORY; return; }
+    InitializeCriticalSection(&c->lock);
+    InitializeConditionVariable(&c->ready);
+    c->queue = (unsigned char *)malloc(WEASEL_RPC_INIT_CAPACITY);
+    if (!c->queue) {
+        DeleteCriticalSection(&c->lock);
+        free(c);
+        *status = ERROR_NOT_ENOUGH_MEMORY;
+        return;
+    }
+    c->capacity = WEASEL_RPC_INIT_CAPACITY;
+    c->refs = 2;
+    c->id = 0;
+    c->slot = 0xFFFFFFFF;
+
+    unsigned long pid = 0;
+    if (!call_identity(&pid, c->client_sid, 128)) {
+        free(c->queue);
+        DeleteCriticalSection(&c->lock);
+        free(c);
+        *status = (unsigned long)RPC_S_ACCESS_DENIED;
+        return;
+    }
+    c->client_pid = pid;
+
+    unsigned long long id = table_add(c);
+    if (id == 0) {
+        free(c->queue);
+        DeleteCriticalSection(&c->lock);
+        free(c);
+        *status = ERROR_NOT_ENOUGH_MEMORY;
+        return;
+    }
+
+    /* per-endpoint SID 白名单由 Rust 判定；拒绝则注销并释放，不抛异常。 */
+    if (!weasel_rpc_on_open(endpoint, id, pid, c->client_sid)) {
+        conn_destroy(c);
+        *status = (unsigned long)RPC_S_ACCESS_DENIED;
+        return;
+    }
+
+    WeaselHandle * hd = (WeaselHandle *)calloc(1, sizeof(*hd));
+    WeaselHandle * hn = (WeaselHandle *)calloc(1, sizeof(*hn));
+    if (!hd || !hn) {
+        weasel_rpc_on_client_close(id);
+        conn_destroy(c);
+        free(hd); free(hn);
+        *status = ERROR_NOT_ENOUGH_MEMORY;
+        return;
+    }
+    hd->conn = c;
+    hn->conn = c;
+    *pConnData = (PWEASEL_CONN)hd;
+    *pConnNotify = (PWEASEL_CONN)hn;
+}
+
+/* 句柄关闭的统一收尾：递减引用；归零时通知 Rust 释放入站并销毁 conn。 */
+static void handle_close(PWEASEL_CONN * pConn) {
+    WeaselHandle * h = (WeaselHandle *)*pConn;
+    if (!h) return;
+    WeaselServerConn * c = h->conn;
+    *pConn = NULL; /* 置 NULL：runtime 此后不再对该句柄调 rundown */
+    free(h);
+    if (c && conn_release(c)) {
+        weasel_rpc_on_client_close(c->id);
+        conn_destroy(c);
     }
 }
+
+/* rundown：客户端进程死亡 / 断连时 runtime 对本连接每个 context handle 调用。
+ * 未显式 WsrClose 的句柄在此释放。已 WsrClose 的句柄（*pConn 已置 NULL）不会再触发。 */
+void __RPC_USER PWEASEL_CONN_rundown(PWEASEL_CONN h) {
+    if (!h) return;
+    WeaselHandle * hd = (WeaselHandle *)h;
+    WeaselServerConn * c = hd->conn;
+    free(hd);
+    if (c && conn_release(c)) {
+        weasel_rpc_on_client_close(c->id);
+        conn_destroy(c);
+    }
+}
+
+void WeaselRpcSrv_WsrClose(PWEASEL_CONN_REF pConn) { handle_close(pConn); }
 
 void WeaselRpcSrv_WsrSend(PWEASEL_CONN pConn, unsigned long cb, unsigned char buf[]) {
-    WeaselServerConn * c = (WeaselServerConn *)pConn;
-    if (!c || !c->queue || cb == 0 || cb > WEASEL_RPC_MAX_FRAME) {
-        RpcRaiseException(RPC_X_INVALID_BOUND);
-    }
-    weasel_rpc_on_client_bytes((unsigned long long)(UINT_PTR)c, buf, cb);
+    WeaselHandle * h = (WeaselHandle *)pConn;
+    WeaselServerConn * c = h ? h->conn : NULL;
+    /* 边界越界交给 /robust 的 NDR；这里只做防御性判空。数据帧交给 Rust 服务端入站通道。 */
+    if (c && c->id != 0 && cb != 0) weasel_rpc_on_client_bytes(c->id, buf, cb);
 }
 
-/* 长轮询：最多 WEASEL_RPC_POLL_MS 取走业务线程 push 的字节。
- * 无数据超时返回 cb=0；连接已关闭且无残留数据时抛 WEASEL_APP_CONNECTION_CLOSED，
- * 客户端存根把它作为 RPC 异常传回 Rust reader（EOF）。
- * 同步超时 API 对 ncalrpc 无效（RpcMgmtSetComTimeout Remarks），故用切片轮询。 */
-void WeaselRpcSrv_WsrReceive(PWEASEL_CONN pConn, unsigned char buf[], unsigned long * pcb) {
-    WeaselServerConn * c = (WeaselServerConn *)pConn;
-    if (!c || !buf || !pcb) RpcRaiseException(RPC_S_INVALID_ARG);
+/* 长轮询：取走业务线程 push 的字节。closed=1 表示连接已结束（EOF）；否则返回 cb（0 = 1 s 内无数据）。
+ * 不用异常表达 EOF（跨版本语义不稳）；同步超时对 ncalrpc 无效故用切片轮询。
+ * https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-rpcmgmtsetcomtimeout */
+void WeaselRpcSrv_WsrReceive(PWEASEL_CONN pConn, unsigned char buf[], unsigned long * pcb,
+                             unsigned long * closed) {
+    WeaselHandle * h = (WeaselHandle *)pConn;
+    WeaselServerConn * c = h ? h->conn : NULL;
+    *closed = 0;
+    if (!c || !buf || !pcb) { *pcb = 0; *closed = 1; return; }
     unsigned long cap = *pcb < WEASEL_RPC_MAX_FRAME ? *pcb : WEASEL_RPC_MAX_FRAME;
     ULONGLONG start = GetTickCount64();
     EnterCriticalSection(&c->lock);
@@ -260,10 +348,10 @@ void WeaselRpcSrv_WsrReceive(PWEASEL_CONN pConn, unsigned char buf[], unsigned l
     for (unsigned long i = 0; i < n; i++) buf[i] = c->queue[(c->tail + i) % c->capacity];
     c->tail = (c->tail + n) % c->capacity;
     c->count -= n;
-    int closed = c->closed;
+    int is_closed = c->closed;
     LeaveCriticalSection(&c->lock);
     *pcb = n;
-    if (closed && n == 0) RpcRaiseException(WEASEL_APP_CONNECTION_CLOSED);
+    *closed = is_closed;
 }
 
 void WeaselRpcSrv_WsrQueryServerPid(handle_t hBinding, unsigned long * pid) {
@@ -273,32 +361,35 @@ void WeaselRpcSrv_WsrQueryServerPid(handle_t hBinding, unsigned long * pid) {
 
 void WeaselRpcSrv_WsrPing(handle_t hBinding) { (void)hBinding; }
 
-/* ---- Rust 服务端调用接口 ----------------------------------------------- */
+/* ---- Rust 服务端调用接口（一律按 id 经表校验，绝不解引用裸指针）--------- */
 
-/* 服务端 -> 客户端一帧：排入该连接的出站队列并唤醒阻塞中的 WsrReceive。 */
-int weasel_rpc_push(unsigned long long server_conn, const unsigned char * data, unsigned long len) {
-    WeaselServerConn * c = (WeaselServerConn *)(UINT_PTR)server_conn;
+/* 服务端 -> 客户端一帧：排入该连接出站队列并唤醒 WsrReceive。
+ * 返回 0 = 成功；非 0 = 连接已失效/关闭（Rust 侧据此断开，不 panic）。 */
+int weasel_rpc_push(unsigned long long id, const unsigned char * data, unsigned long len) {
+    WeaselServerConn * c = table_lookup(id);
     if (!c || len == 0 || len > WEASEL_RPC_MAX_FRAME) return 1;
     EnterCriticalSection(&c->lock);
-    if (!c->closed && c->queue) {
-        if (c->count + len > c->capacity && !wring_grow(c, c->count + len))
-            len = c->capacity - c->count;
-        if (c->count + len <= c->capacity) {
-            for (unsigned long i = 0; i < len; i++)
-                c->queue[(c->head + i) % c->capacity] = data[i];
-            c->head = (c->head + len) % c->capacity;
-            c->count += len;
-        }
-        WakeConditionVariable(&c->ready);
+    if (c->closed || !c->queue) {
+        LeaveCriticalSection(&c->lock);
+        return 1;
     }
-    int closed = c->closed || !c->queue;
+    if (c->count + len > c->capacity && !wring_grow(c, c->count + len))
+        len = c->capacity - c->count;
+    if (c->count + len <= c->capacity) {
+        for (unsigned long i = 0; i < len; i++)
+            c->queue[(c->head + i) % c->capacity] = data[i];
+        c->head = (c->head + len) % c->capacity;
+        c->count += len;
+    }
+    WakeConditionVariable(&c->ready);
+    int is_closed = c->closed;
     LeaveCriticalSection(&c->lock);
-    return closed;
+    return is_closed;
 }
 
-/* 服务端主动断开：只标记关闭并唤醒 Receive；内存释放归 rundown。 */
-void weasel_rpc_close_conn(unsigned long long server_conn) {
-    WeaselServerConn * c = (WeaselServerConn *)(UINT_PTR)server_conn;
+/* 服务端主动断开：标记 closed 并唤醒 Receive；conn 释放仍归 rundown / WsrClose 引用计数。 */
+void weasel_rpc_close_conn(unsigned long long id) {
+    WeaselServerConn * c = table_lookup(id);
     if (!c) return;
     EnterCriticalSection(&c->lock);
     c->closed = 1;
@@ -306,15 +397,14 @@ void weasel_rpc_close_conn(unsigned long long server_conn) {
     LeaveCriticalSection(&c->lock);
 }
 
-int weasel_rpc_client_pid(unsigned long long server_conn) {
-    WeaselServerConn * c = (WeaselServerConn *)(UINT_PTR)server_conn;
+int weasel_rpc_client_pid(unsigned long long id) {
+    WeaselServerConn * c = table_lookup(id);
     return c ? (int)c->client_pid : 0;
 }
 
-/* 客户端可执行文件名（替代 GetNamedPipeClientProcessId + QueryFullProcessImageNameW）。 */
-int weasel_rpc_client_executable(unsigned long long server_conn, unsigned short * exe_out,
-                                 unsigned long cap) {
-    WeaselServerConn * c = (WeaselServerConn *)(UINT_PTR)server_conn;
+/* 客户端可执行文件名（替代 GetNamedPipeClientProcessId + QueryFullProcessImageNameW，用于 per-app 配置，非认证）。 */
+int weasel_rpc_client_executable(unsigned long long id, unsigned short * exe_out, unsigned long cap) {
+    WeaselServerConn * c = table_lookup(id);
     if (!c || c->client_pid == 0 || !exe_out || cap < 2) return 0;
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, c->client_pid);
     if (!process) return 0;

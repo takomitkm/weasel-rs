@@ -61,22 +61,14 @@ mod ffi {
     use std::ffi::{c_int, c_uchar, c_ulong, c_ulonglong, c_ushort};
 
     unsafe extern "system" {
-        // 服务端
-        pub fn weasel_rpc_listen(
-            endpoint: *const c_ushort,
-            sid_list: *const c_ushort,
-            sid_count: c_int,
-        ) -> c_int;
+        // 服务端：参数是 conn id 令牌（weasel_rpc_server.c 的 id 表），非裸指针。
+        pub fn weasel_rpc_listen(endpoint: *const c_ushort) -> c_int;
         pub fn weasel_rpc_stop_listening();
-        pub fn weasel_rpc_push(
-            server_conn: c_ulonglong,
-            data: *const c_uchar,
-            len: c_ulong,
-        ) -> c_int;
-        pub fn weasel_rpc_close_conn(server_conn: c_ulonglong);
-        pub fn weasel_rpc_client_pid(server_conn: c_ulonglong) -> c_int;
+        pub fn weasel_rpc_push(conn_id: c_ulonglong, data: *const c_uchar, len: c_ulong) -> c_int;
+        pub fn weasel_rpc_close_conn(conn_id: c_ulonglong);
+        pub fn weasel_rpc_client_pid(conn_id: c_ulonglong) -> c_int;
         pub fn weasel_rpc_client_executable(
-            server_conn: c_ulonglong,
+            conn_id: c_ulonglong,
             exe_out: *mut c_ushort,
             cap: c_ulong,
         ) -> c_int;
@@ -86,21 +78,20 @@ mod ffi {
         pub fn weasel_rpc_open(
             binding: c_ulonglong,
             endpoint: *const c_ushort,
-            conn_out: *mut c_ulonglong,
+            conn_data_out: *mut c_ulonglong,
+            conn_notify_out: *mut c_ulonglong,
             server_pid_out: *mut u32,
+            open_status_out: *mut c_ulong,
         ) -> c_int;
+        /// 关闭一个 context handle（每条连接对 data / notify 各调用一次）。
         pub fn weasel_rpc_close(conn: c_ulonglong) -> c_int;
-        pub fn weasel_rpc_send(
-            binding: c_ulonglong,
-            conn: c_ulonglong,
-            data: *const c_uchar,
-            len: c_ulong,
-        ) -> c_int;
+        pub fn weasel_rpc_send(conn_data: c_ulonglong, data: *const c_uchar, len: c_ulong)
+        -> c_int;
         pub fn weasel_rpc_receive(
-            binding: c_ulonglong,
-            conn: c_ulonglong,
+            conn_notify: c_ulonglong,
             data: *mut c_uchar,
             inout_len: *mut c_ulong,
+            eof_out: *mut c_ulong,
         ) -> c_int;
         pub fn weasel_rpc_ping(binding: c_ulonglong) -> c_int;
     }
@@ -113,38 +104,84 @@ struct ServerEntry {
 }
 
 static SERVERS: OnceLock<Mutex<HashMap<u64, ServerEntry>>> = OnceLock::new();
-static ACCEPTORS: OnceLock<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<u64>>>> =
-    OnceLock::new();
+
+/// 每个 endpoint 的 accept 队列 + per-endpoint SID 白名单（大小写不敏感）。
+/// 队列元素是 (server_conn, 已登记的入站接收端)：入站在授权成功的那一刻就绑定，
+/// 避免 accept 尚未取走连接时到达的首帧被丢弃。
+struct Acceptor {
+    tx: tokio::sync::mpsc::UnboundedSender<(u64, tokio::sync::mpsc::Receiver<Vec<u8>>)>,
+    allowed_sids: Vec<String>,
+}
+
+type AcceptorMap = Mutex<HashMap<String, Acceptor>>;
+static ACCEPTORS: OnceLock<AcceptorMap> = OnceLock::new();
 
 fn servers() -> &'static Mutex<HashMap<u64, ServerEntry>> {
     SERVERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
-fn acceptors() -> &'static Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<u64>>> {
+fn acceptors() -> &'static AcceptorMap {
     ACCEPTORS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// C 服务端 manager 在 `WsrOpen` 授权成功后回调：按 endpoint 名路由到对应监听器的 accept 队列。
+/// C 服务端 manager 在 `WsrOpen` 采集完调用方身份后回调：
+/// 按 endpoint 名路由到对应 [`PipeListener`] 的 accept 队列，并执行该端点的 SID 白名单。
+/// 返回 1 = 允许并已登记（conn_id -> 入站通道，并推入 accept 队列）；
+/// 返回 0 = 拒绝（endpoint 未监听 / SID 不在白名单），C 侧经 [out] status 回传拒绝码并释放。
+///
+/// 这是真正的 per-endpoint 授权点：安全回调只做认证级别粗过滤，
+/// 不承载端点粒度策略（见 weasel_rpc_server.c 顶部注释）。
 #[no_mangle]
-pub extern "C" fn weasel_rpc_on_open(endpoint: *const u16, server_conn: u64, _client_pid: u32) {
-    if endpoint.is_null() {
-        return;
+pub extern "C" fn weasel_rpc_on_open(
+    endpoint: *const u16,
+    conn_id: u64,
+    _client_pid: u32,
+    caller_sid: *const u16,
+) -> i32 {
+    if endpoint.is_null() || caller_sid.is_null() {
+        return 0;
     }
     // SAFETY: MIDL [string] wchar_t[256] 参数由 /robust 保证 NUL 结尾且长度 < 256。
-    let name = unsafe {
-        let mut len = 0;
-        while len < 256 && *endpoint.add(len) != 0 {
-            len += 1;
-        }
-        String::from_utf16_lossy(std::slice::from_raw_parts(endpoint, len))
+    let name = unsafe { read_utf16_bounded(endpoint, 256) };
+    // SAFETY: 规范 SID 串（S-1-5-…），长度远小于 128。
+    let sid = unsafe { read_utf16_bounded(caller_sid, 128) };
+    let mut map = acceptors().lock().unwrap_or_else(|p| p.into_inner());
+    let Some(acceptor) = map.get_mut(&name) else {
+        return 0;
     };
-    let tx = acceptors()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&name)
-        .cloned();
-    if let Some(tx) = tx {
-        let _ = tx.send(server_conn);
+    if !acceptor
+        .allowed_sids
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&sid))
+    {
+        return 0;
     }
+    // 授权通过：立刻登记入站通道，再交给 accept()。
+    let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(64);
+    servers().lock().unwrap_or_else(|p| p.into_inner()).insert(
+        conn_id,
+        ServerEntry {
+            inbound: inbound_tx,
+        },
+    );
+    if acceptor.tx.send((conn_id, inbound_rx)).is_err() {
+        servers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&conn_id);
+        return 0;
+    }
+    1
+}
+
+/// 读取至多 cap 个 UTF-16 code unit 的 NUL 结尾串（找不到 NUL 时截断到 cap）。
+/// # Safety
+/// `ptr` 必须指向至少 cap 个可读 u16 或一个 NUL 结尾且长度 < cap 的 UTF-16 串。
+unsafe fn read_utf16_bounded(ptr: *const u16, cap: usize) -> String {
+    let mut len = 0;
+    while len < cap && unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 /// C 服务端 manager 在 `WsrSend` 回调：把客户端字节推入该连接的入站通道。
@@ -205,9 +242,8 @@ pub fn endpoint_name(component: &str) -> io::Result<String> {
 /// 遵循微软 "Do Not Use Endpoint Security"）。
 pub struct PipeListener {
     endpoint: String,
-    allowed_sids: Vec<String>,
     registered: bool,
-    rx: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<(u64, tokio::sync::mpsc::Receiver<Vec<u8>>)>,
 }
 
 impl PipeListener {
@@ -226,10 +262,15 @@ impl PipeListener {
         acceptors()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(endpoint.clone(), tx);
+            .insert(
+                endpoint.clone(),
+                Acceptor {
+                    tx,
+                    allowed_sids: sids,
+                },
+            );
         Self {
             endpoint,
-            allowed_sids: sids,
             registered: false,
             rx,
         }
@@ -245,22 +286,9 @@ impl PipeListener {
             return Ok(());
         }
         let endpoint = to_utf16(&self.endpoint);
-        let mut sids = Vec::with_capacity(self.allowed_sids.len() * 128);
-        for sid in &self.allowed_sids {
-            let mut unit = [0u16; 128];
-            let wide = to_utf16(sid);
-            let len = wide.len().min(127);
-            unit[..len].copy_from_slice(&wide[..len]);
-            sids.extend_from_slice(&unit);
-        }
-        // SAFETY: endpoint / sids 在调用期间保持有效；C 层复制内容。
-        let status = unsafe {
-            ffi::weasel_rpc_listen(
-                endpoint.as_ptr(),
-                sids.as_ptr(),
-                self.allowed_sids.len() as i32,
-            )
-        };
+        // SAFETY: endpoint 在调用期间保持有效；C 层复制内容。SID 白名单由 Rust 侧
+        // weasel_rpc_on_open 逐连接判定（per-endpoint），不经 C 传递。
+        let status = unsafe { ffi::weasel_rpc_listen(endpoint.as_ptr()) };
         if status != 0 {
             return Err(to_io(status));
         }
@@ -272,12 +300,12 @@ impl PipeListener {
     /// tokio 取消安全：未取出的 server_conn 保留在 unbounded channel 中。
     pub async fn accept(&mut self) -> io::Result<RpcStream> {
         self.bind()?;
-        let server_conn = self
+        let (server_conn, inbound) = self
             .rx
             .recv()
             .await
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "listener dropped"))?;
-        Ok(RpcStream::from_server_conn(server_conn))
+        Ok(RpcStream::from_server_conn(server_conn, inbound))
     }
 }
 
@@ -296,19 +324,21 @@ impl Drop for PipeListener {
 /// 已建立的 ncalrpc 字节流，实现 AsyncRead + AsyncWrite，供 data_frame 使用。
 ///
 /// 同一类型承载两端角色：
-/// - 客户端（`binding != 0`）：写走 `WclSend` 存根，读由专用线程阻塞 `WclReceive` 灌入。
-/// - 服务端（`binding == 0`）：写走本地 `push` 队列，读从 C 回调灌入的入站通道取。
+/// - 客户端：`conn_data` 承载 Send/Close，`conn_notify`+`binding` 由 reader 线程持有并最终关闭。
+/// - 服务端：`conn_id` 是可验证令牌（非裸指针），写走本地 push，读从 C 回调灌入的入站通道取。
 pub struct RpcStream {
-    /// 客户端绑定句柄；服务端连接为 0。
-    binding: u64,
-    /// context handle（对客户端不透明、对服务端为真实指针），两端共用。
-    conn: u64,
     is_server: bool,
+    /// 客户端数据向 context handle（Send/Close）；服务端为 0。
+    conn_data: u64,
+    /// 服务端 conn 令牌（push/close_conn/client_pid/executable 用）；客户端为 0。
+    conn_id: u64,
+    /// 客户端 reader 线程句柄；服务端为 None。线程负责关闭 conn_notify 与释放绑定。
+    reader: Option<std::thread::JoinHandle<()>>,
+    /// 客户端关闭信号：置位后 reader 在 ≤1 s 内退出并清理 conn_notify + binding。
+    close_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     server_pid: u32,
-    /// 读侧统一来源：客户端由 receive 线程喂入，服务端由 C 回调喂入。
     rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
     pending: Vec<u8>,
-    read_eof: bool,
 }
 
 impl RpcStream {
@@ -321,31 +351,50 @@ impl RpcStream {
         if status != 0 {
             return Err(to_io(status));
         }
-        let mut conn = 0u64;
+        let mut conn_data = 0u64;
+        let mut conn_notify = 0u64;
         let mut server_pid = 0u32;
+        let mut open_status = 0u32;
         // SAFETY: binding 为刚创建的有效句柄。
-        let status =
-            unsafe { ffi::weasel_rpc_open(binding, ep.as_ptr(), &mut conn, &mut server_pid) };
+        let status = unsafe {
+            ffi::weasel_rpc_open(
+                binding,
+                ep.as_ptr(),
+                &mut conn_data,
+                &mut conn_notify,
+                &mut server_pid,
+                &mut open_status,
+            )
+        };
         if status != 0 {
             unsafe { ffi::weasel_rpc_free_binding(binding) };
             return Err(to_io(status));
         }
-        // reader 线程：阻塞在 WclReceive，把服务端推送的字节灌入通道。
+        if open_status != 0 {
+            // 服务端授权拒绝：未分配句柄，仅需释放绑定。
+            unsafe { ffi::weasel_rpc_free_binding(binding) };
+            return Err(to_io(open_status as i32));
+        }
+        // reader 线程：阻塞在 WclReceive（服务端最多 1 s 切片），灌入通道；退出时清理 notify + 绑定。
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let read_binding = binding;
-        let read_conn = conn;
+        let close_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_flag = close_signal.clone();
         let spawn = std::thread::Builder::new()
             .name("weasel-ncalrpc-rx".into())
             .spawn(move || {
                 let mut buf = vec![0u8; 1024 * 1024];
                 loop {
+                    if reader_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     let mut len = buf.len() as u32;
-                    // SAFETY: buf 在调用期间有效；服务端 WsrReceive 最多阻塞 1 s。
+                    let mut eof = 0u32;
+                    // SAFETY: buf 在调用期间有效；conn_notify 为本连接有效句柄。
                     let status = unsafe {
-                        ffi::weasel_rpc_receive(read_binding, read_conn, buf.as_mut_ptr(), &mut len)
+                        ffi::weasel_rpc_receive(conn_notify, buf.as_mut_ptr(), &mut len, &mut eof)
                     };
-                    if status != 0 {
-                        break; // EOF / 连接关闭 / RPC 错误
+                    if status != 0 || eof != 0 {
+                        break; // 传输失败 / 连接结束
                     }
                     if len == 0 {
                         continue; // 1 s 轮询超时，无数据
@@ -354,40 +403,47 @@ impl RpcStream {
                         break; // 接收端已释放
                     }
                 }
+                // reader 独占清理：关闭通知向句柄，再释放绑定。
+                unsafe { ffi::weasel_rpc_close(conn_notify) };
+                unsafe { ffi::weasel_rpc_free_binding(binding) };
             });
-        if spawn.is_err() {
-            unsafe {
-                ffi::weasel_rpc_close(conn);
-                ffi::weasel_rpc_free_binding(binding)
-            };
-            return Err(io::Error::other("failed to spawn ncalrpc reader"));
+        match spawn {
+            Ok(handle) => Ok(Self {
+                is_server: false,
+                conn_data,
+                conn_id: 0,
+                reader: Some(handle),
+                close_signal: Some(close_signal),
+                server_pid,
+                rx: Some(rx),
+                pending: Vec::new(),
+            }),
+            Err(error) => {
+                // 线程起不来：主线程负责关闭全部句柄与绑定。
+                unsafe { ffi::weasel_rpc_close(conn_data) };
+                unsafe { ffi::weasel_rpc_close(conn_notify) };
+                unsafe { ffi::weasel_rpc_free_binding(binding) };
+                Err(io::Error::new(
+                    error.kind(),
+                    "failed to spawn ncalrpc reader",
+                ))
+            }
         }
-        Ok(Self {
-            binding,
-            conn,
-            is_server: false,
-            server_pid,
-            rx: Some(rx),
-            pending: Vec::new(),
-            read_eof: false,
-        })
     }
 
-    /// 服务端：由 accept 得到的 server_conn 构造，并登记入站通道供 C 回调写入。
-    fn from_server_conn(conn: u64) -> Self {
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        servers()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(conn, ServerEntry { inbound: tx });
+    /// 服务端：由 accept 得到的 conn_id + 入站接收端构造。
+    /// 入站通道已在 weasel_rpc_on_open 授权时登记进 SERVERS，这里只取用其接收端，
+    /// 不得再次 insert（会覆盖授权时登记的发送端，导致首帧丢失）。
+    fn from_server_conn(conn_id: u64, inbound: tokio::sync::mpsc::Receiver<Vec<u8>>) -> Self {
         Self {
-            binding: 0,
-            conn,
             is_server: true,
+            conn_data: 0,
+            conn_id,
+            reader: None,
+            close_signal: None,
             server_pid: 0,
-            rx: Some(rx),
+            rx: Some(inbound),
             pending: Vec::new(),
-            read_eof: false,
         }
     }
 
@@ -402,8 +458,8 @@ impl RpcStream {
         if !self.is_server {
             return None;
         }
-        // SAFETY: conn 为服务端进程内有效的 context handle 指针。
-        let pid = unsafe { ffi::weasel_rpc_client_pid(self.conn) };
+        // SAFETY: conn_id 为经表校验的令牌。
+        let pid = unsafe { ffi::weasel_rpc_client_pid(self.conn_id) };
         (pid > 0).then_some(pid as u32)
     }
 
@@ -415,7 +471,7 @@ impl RpcStream {
         let mut buf = [0u16; 32768];
         // SAFETY: buf 容量足够；C 层保证 NUL 终止。
         let len = unsafe {
-            ffi::weasel_rpc_client_executable(self.conn, buf.as_mut_ptr(), buf.len() as u32)
+            ffi::weasel_rpc_client_executable(self.conn_id, buf.as_mut_ptr(), buf.len() as u32)
         };
         if len <= 0 {
             return None;
@@ -454,7 +510,6 @@ impl AsyncRead for RpcStream {
             match std::pin::Pin::new(rx).poll_recv(cx) {
                 std::task::Poll::Ready(Some(bytes)) => self.pending = bytes,
                 std::task::Poll::Ready(None) => {
-                    self.read_eof = true;
                     return std::task::Poll::Ready(Ok(())); // EOF
                 }
                 std::task::Poll::Pending => return std::task::Poll::Pending,
@@ -478,12 +533,12 @@ impl AsyncWrite for RpcStream {
         }
         let status = if self.is_server {
             // 服务端写：排入本连接出站队列，供对端 WsrReceive 取走。
-            // SAFETY: conn 为服务端进程内有效指针。
-            unsafe { ffi::weasel_rpc_push(self.conn, buf.as_ptr(), buf.len() as u32) }
+            // SAFETY: conn_id 为经表校验的令牌。
+            unsafe { ffi::weasel_rpc_push(self.conn_id, buf.as_ptr(), buf.len() as u32) }
         } else {
-            // 客户端写：调用 WclSend 存根，直接把帧送进服务端 manager。
-            // SAFETY: binding / conn 有效；buf 在调用期间有效。
-            unsafe { ffi::weasel_rpc_send(self.binding, self.conn, buf.as_ptr(), buf.len() as u32) }
+            // 客户端写：调用 WclSend 存根（数据向句柄），把帧送进服务端 manager。
+            // SAFETY: conn_data 有效；buf 在调用期间有效。
+            unsafe { ffi::weasel_rpc_send(self.conn_data, buf.as_ptr(), buf.len() as u32) }
         };
         if status != 0 {
             return std::task::Poll::Ready(Err(to_io(status)));
@@ -499,10 +554,9 @@ impl AsyncWrite for RpcStream {
     }
 
     fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
+        self: std::pin::Pin<&mut Self>,
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        self.read_eof = true;
         std::task::Poll::Ready(Ok(()))
     }
 }
@@ -510,17 +564,25 @@ impl AsyncWrite for RpcStream {
 impl Drop for RpcStream {
     fn drop(&mut self) {
         if self.is_server {
-            // 服务端：标记连接关闭，唤醒对端 Receive；释放由服务端 C 侧在收到 Close 或
-            // 客户端进程死亡触发 rundown 时完成。这里主动断开也通知一次入站通道移除。
-            unsafe { ffi::weasel_rpc_close_conn(self.conn) };
+            // 服务端：标记连接关闭并唤醒对端 Receive；conn 内存释放归 C 侧引用计数
+            // （客户端 WsrClose 或断连 rundown）。这里同时移除入站表项。
+            unsafe { ffi::weasel_rpc_close_conn(self.conn_id) };
             servers()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(&self.conn);
+                .remove(&self.conn_id);
         } else {
-            // 客户端：正常关闭本连接（触发服务端 WsrClose -> 释放），再释放绑定。
-            unsafe { ffi::weasel_rpc_close(self.conn) };
-            unsafe { ffi::weasel_rpc_free_binding(self.binding) };
+            // 客户端：置关闭信号让 reader 线程尽快退出，然后关闭数据向句柄。
+            // conn_notify 与绑定由 reader 线程在其 receive 返回后关闭，避免与进行中的
+            // WclReceive 并发操作同一句柄（context handle 非线程安全）。
+            if let Some(flag) = &self.close_signal {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            unsafe { ffi::weasel_rpc_close(self.conn_data) };
+            // 有界等待 reader 退出（≤ 一个 1 s 轮询切片 + 收尾）。不强杀线程。
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
         }
     }
 }

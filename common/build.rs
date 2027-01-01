@@ -185,7 +185,9 @@ fn build_rpc_idl() {
         .flag_if_supported("/wd4244")
         .flag_if_supported("/utf-8")
         .compile("weasel_rpc");
+    // rpcrt4：RPC 运行时；advapi32：ConvertSidToStringSidW / 令牌查询。
     println!("cargo:rustc-link-lib=rpcrt4");
+    println!("cargo:rustc-link-lib=advapi32");
 }
 
 fn find_midl() -> Option<PathBuf> {

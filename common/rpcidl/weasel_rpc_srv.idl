@@ -5,13 +5,14 @@
  * manager 同名」的重复符号问题（weasel-rs 每个进程同时充当客户端与服务端）。
  * 服务端存根（weasel_rpc_srv_s.c）与手写的 Wsr* manager 在此文件下编译。
  *
- * 数据模型（与客户端存根 weasel_rpc.idl 的 Wcl* 一一对应）：
- * - WsrSend：客户端 -> 服务端字节，manager 交给 Rust 服务端入站通道。
- * - WsrReceive：服务端 -> 客户端字节；服务端 conn 持有出站队列，长轮询取走。
- * - WsrOpen：授权 + 登记 endpoint 路由，返回 context handle。
- * [context_handle] 与 rundown 依据：
- *   https://learn.microsoft.com/en-us/windows/win32/midl/context-handle
- *   https://learn.microsoft.com/en-us/windows/win32/rpc/server-context-run-down-routine
+ * 双 context handle（与客户端存根 weasel_rpc.idl 一一对应）：
+ * - connData：Send / Close 使用，按键路径不被 Receive 长轮询队头阻塞。
+ *   [context_handle] 默认对同一句柄上的调用串行化
+ *   （https://learn.microsoft.com/en-us/windows/win32/midl/context-handle），
+ *   若共用一个句柄，Receive 的 1 s 轮询会阻塞按键。
+ * - connNotify：仅 Receive 长轮询使用。
+ * 服务端连接对象引用计数 = 2；Close 释放一份并把句柄置 NULL，
+ * 断连触发的 rundown 释放未显式关闭的那份。
  */
 
 [
@@ -28,7 +29,8 @@ interface WeaselRpcSrv
     void WsrOpen(
         [in] handle_t hBinding,
         [in, string] wchar_t endpoint[256],
-        [out] PWEASEL_CONN_REF pConn
+        [out] PWEASEL_CONN_REF pConnData,
+        [out] PWEASEL_CONN_REF pConnNotify
         );
 
     void WsrClose(
@@ -36,13 +38,13 @@ interface WeaselRpcSrv
         );
 
     void WsrSend(
-        [in] PWEASEL_CONN pConn,
+        [in] PWEASEL_CONN pConnData,
         [in, range(0, WEASEL_RPC_MAX_FRAME)] unsigned long cb,
         [in, size_is(cb)] unsigned char buf[]
         );
 
     void WsrReceive(
-        [in] PWEASEL_CONN pConn,
+        [in] PWEASEL_CONN pConnNotify,
         [out, size_is(,*pcb)] unsigned char buf[],
         [in, out] unsigned long * pcb
         );

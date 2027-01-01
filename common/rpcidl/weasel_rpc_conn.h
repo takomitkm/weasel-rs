@@ -1,8 +1,16 @@
-/* weasel_rpc_conn.h -- 服务端连接与出站队列的共享内部定义。
+/* weasel_rpc_conn.h -- 服务端连接对象、句柄与环形缓冲的内部定义。
  *
- * 仅由服务端 TU（weasel_rpc_server.c）使用；客户端 TU 不 include 本文件。
- * context handle (PWEASEL_CONN) 在 NDR 下对客户端不透明，其真实指针只在服务端进程有效，
- * 因此 Rust 服务端保存该指针（u64）用于 push/close/query，客户端绝不解引用它。
+ * 仅由服务端 TU（weasel_rpc_server.c）include；客户端 TU 不使用。
+ *
+ * 两级对象：
+ * - WeaselServerConn：真正的连接状态（出站队列 + 身份），一条逻辑连接一个，引用计数 refs=2。
+ * - WeaselHandle：context handle 实际指向的小对象，仅持有 conn 指针 + id 令牌。
+ *   为什么要多这一层：两个 context handle（数据向 / 通知向）必须是**不同的不透明值**，
+ *   否则 MIDL 按句柄值串行化时它们仍落在同一序列域，拆分就失去意义。让每个句柄指向
+ *   独立的 WeaselHandle 分配（指针不同 -> 序列化域不同），但共享同一个 conn。
+ *
+ * 生命周期：refs 归零才真正释放 conn。每个句柄要么被 WsrClose 正常关闭（置 NULL，
+ * 不再触发 rundown），要么在断连/进程死亡时由 rundown 释放——两条路径互斥，各减一次 refs。
  */
 #ifndef WEASEL_RPC_CONN_H
 #define WEASEL_RPC_CONN_H
@@ -19,11 +27,20 @@ typedef struct WeaselServerConn {
     unsigned char * queue;   /* 服务端 -> 客户端 出站字节环 */
     unsigned long head, tail, count, capacity;
     int closed;
+    int refs;                /* 存活句柄数；归零释放 conn */
     unsigned long client_pid;
     unsigned short client_sid[128];
+    /* 交给 Rust 侧的可验证令牌：高 32 位 = 表槽位，低 32 位 = generation。
+     * conn 释放后槽位置空、generation 保留，Rust 的过期令牌一律查不到。 */
+    unsigned long long id;
+    unsigned long slot;
 } WeaselServerConn;
 
-/* ring_grow：把环形缓冲扩容到至少 need 字节，返回是否成功。 */
+typedef struct WeaselHandle {
+    WeaselServerConn * conn;
+} WeaselHandle;
+
+/* 把环形缓冲扩容到至少能容纳 need 字节，并线性化已有数据。返回是否成功。 */
 static int wring_grow(WeaselServerConn * c, unsigned long need) {
     unsigned long ncap = c->capacity;
     while (ncap < need) ncap *= 2;

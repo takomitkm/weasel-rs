@@ -12,10 +12,7 @@ use std::{
 
 use proptest::{prelude::*, test_runner::TestCaseResult};
 use prost::Message;
-use tokio::{
-    net::windows::named_pipe::{ClientOptions, NamedPipeClient},
-    time::timeout,
-};
+use tokio::time::timeout;
 use weasel_common::{
     data_frame,
     input::{
@@ -142,7 +139,7 @@ impl Processor<Ideal> for EngineThread {
 
 struct Tip {
     pipe_name: String,
-    pipe: NamedPipeClient,
+    pipe: weasel_common::ncalrpc::RpcStream,
     client: Client<SessionId, Action, Mode>,
     id: Option<TipId>,
     outputs: Vec<Output>,
@@ -150,9 +147,9 @@ struct Tip {
 }
 
 impl Tip {
-    async fn connect(pipe_name: &str) -> NamedPipeClient {
+    async fn connect(pipe_name: &str) -> weasel_common::ncalrpc::RpcStream {
         loop {
-            match ClientOptions::new().open(pipe_name) {
+            match weasel_common::ncalrpc::RpcStream::connect(pipe_name) {
                 Ok(pipe) => return pipe,
                 Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
             }
