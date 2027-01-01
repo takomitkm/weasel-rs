@@ -1,0 +1,48 @@
+name: Transport bench (Named Pipe vs ncalrpc)
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Prepare build environment
+        run: ./scripts/prepare-ci.ps1 -Architecture x64
+
+      - name: Build ncalrpc variant (this branch)
+        run: cargo build --locked --release -p weasel-transport-bench
+
+      - name: Build Named Pipe (bench/master-base) variant
+        run: |
+          git fetch --no-tags origin bench/master-base
+          git worktree add ../np-base FETCH_HEAD
+          cargo build --release -p weasel-transport-bench --manifest-path ../np-base/Cargo.toml --target-dir ../np-target
+          if ($LASTEXITCODE -ne 0) { throw 'Named Pipe variant build failed.' }
+
+      - name: Run A/B bench (interleaved, same machine)
+        run: |
+          python bench/run_bench.py --np-exe ../np-target/release/weasel-transport-bench.exe --rpc-exe target/release/weasel-transport-bench.exe --rounds 5 --out bench-results
+          if ($LASTEXITCODE -ne 0) { throw 'bench run failed.' }
+
+      - name: Publish summary
+        run: Get-Content bench-results/summary.md -Encoding utf8 | Add-Content $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: transport-bench-results
+          path: bench-results
+          if-no-files-found: error
+          compression-level: 0
