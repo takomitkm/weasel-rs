@@ -130,7 +130,7 @@ fn acceptors() -> &'static AcceptorMap {
 ///
 /// 这是真正的 per-endpoint 授权点：安全回调只做认证级别粗过滤，
 /// 不承载端点粒度策略（见 weasel_rpc_server.c 顶部注释）。
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn weasel_rpc_on_open(
     endpoint: *const u16,
     conn_id: u64,
@@ -185,7 +185,7 @@ unsafe fn read_utf16_bounded(ptr: *const u16, cap: usize) -> String {
 }
 
 /// C 服务端 manager 在 `WsrSend` 回调：把客户端字节推入该连接的入站通道。
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn weasel_rpc_on_client_bytes(server_conn: u64, data: *const u8, len: u32) {
     if data.is_null() || len == 0 {
         return;
@@ -217,7 +217,7 @@ pub extern "C" fn weasel_rpc_on_client_bytes(server_conn: u64, data: *const u8, 
 }
 
 /// C 服务端 rundown / WsrClose 回调：移除连接表条目，令服务端读侧得到 EOF。
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn weasel_rpc_on_client_close(server_conn: u64) {
     servers()
         .lock()
