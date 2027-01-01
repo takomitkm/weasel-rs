@@ -97,7 +97,7 @@ int weasel_rpc_open(unsigned long long binding, const unsigned short * endpoint,
     RPC_STATUS st = RPC_S_OK;
     PWEASEL_CONN data = NULL, notify = NULL;
     unsigned long open_status = 0, pid = 0;
-    WRAP_RPC(WeaselRpc_WclOpen((handle_t)(UINT_PTR)binding, (wchar_t (*)[256])endpoint,
+    WRAP_RPC(WclOpen((handle_t)(UINT_PTR)binding, (wchar_t (*)[256])endpoint,
                                &data, &notify, &open_status));
     if (st != RPC_S_OK) return (int)st;
     if (open_status != 0) {
@@ -105,11 +105,11 @@ int weasel_rpc_open(unsigned long long binding, const unsigned short * endpoint,
         *open_status_out = open_status;
         return 0;
     }
-    WRAP_RPC(WeaselRpc_WclQueryServerPid((handle_t)(UINT_PTR)binding, &pid));
+    WRAP_RPC(WclQueryServerPid((handle_t)(UINT_PTR)binding, &pid));
     if (st != RPC_S_OK) {
         /* 传输失败：句柄可能已在服务端失效，尽力关闭数据向句柄。 */
         PWEASEL_CONN d = data;
-        WeaselRpc_WclClose(&d);
+        WclClose(&d);
         return (int)st;
     }
     *conn_data_out = (unsigned long long)(UINT_PTR)data;
@@ -124,7 +124,7 @@ int weasel_rpc_close(unsigned long long conn) {
     RPC_STATUS st = RPC_S_OK;
     if (conn) {
         PWEASEL_CONN h = (PWEASEL_CONN)(UINT_PTR)conn;
-        WRAP_RPC(WeaselRpc_WclClose(&h));
+        WRAP_RPC(WclClose(&h));
     }
     return (int)st;
 }
@@ -132,7 +132,7 @@ int weasel_rpc_close(unsigned long long conn) {
 /* 客户端 -> 服务端一帧（走数据向句柄）。 */
 int weasel_rpc_send(unsigned long long conn_data, const unsigned char * data, unsigned long len) {
     RPC_STATUS st;
-    WRAP_RPC(WeaselRpc_WclSend((PWEASEL_CONN)(UINT_PTR)conn_data, len, (unsigned char *)data));
+    WRAP_RPC(WclSend((PWEASEL_CONN)(UINT_PTR)conn_data, len, (unsigned char *)data));
     return (int)st;
 }
 
@@ -142,12 +142,12 @@ int weasel_rpc_receive(unsigned long long conn_notify, unsigned char * data,
                        unsigned long * inout_len, unsigned long * eof_out) {
     RPC_STATUS st;
     *eof_out = 0;
-    WRAP_RPC(WeaselRpc_WclReceive((PWEASEL_CONN)(UINT_PTR)conn_notify, data, inout_len, eof_out));
+    WRAP_RPC(WclReceive((PWEASEL_CONN)(UINT_PTR)conn_notify, data, inout_len, eof_out));
     return (int)st;
 }
 
 int weasel_rpc_ping(unsigned long long binding) {
     RPC_STATUS st;
-    WRAP_RPC(WeaselRpc_WclPing((handle_t)(UINT_PTR)binding));
+    WRAP_RPC(WclPing((handle_t)(UINT_PTR)binding));
     return (int)st;
 }

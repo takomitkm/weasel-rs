@@ -1,7 +1,7 @@
-/* weasel_rpc_server.c -- ncalrpc 服务端：注册端点 + 实现 MIDL manager（WeaselRpcSrv_Wsr*）。
+/* weasel_rpc_server.c -- ncalrpc 服务端：注册端点 + 实现 MIDL manager（Wsr*）。
  *
- * 命名规则：MIDL 生成的服务端存根调用 manager 时使用 `接口名_过程名`，因此本文件的
- * manager 必须带 WeaselRpcSrv_ 前缀（客户端 TU 同理使用 WeaselRpc_Wcl*）。
+ * 命名规则：MIDL 默认让客户端存根函数与 manager 使用**过程名**（不带接口前缀），
+ * 因此本文件实现的是 WsrOpen/WsrClose/... 等裸名 manager（客户端 TU 调用 Wcl*）。
  *
  * 生命周期（本文件的核心正确性约束，详见 weasel_rpc_conn.h）：
  * - context handle 指向 WeaselHandle（不透明小对象），其 conn 指针只在本服务端进程有效，
@@ -227,7 +227,7 @@ static void conn_destroy(WeaselServerConn * c) {
 
 /* ---- MIDL manager 实现 -------------------------------------------------- */
 
-void WeaselRpcSrv_WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
+void WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
                           PWEASEL_CONN_REF pConnData, PWEASEL_CONN_REF pConnNotify,
                           unsigned long * status) {
     (void)hBinding;
@@ -318,9 +318,9 @@ void __RPC_USER PWEASEL_CONN_rundown(PWEASEL_CONN h) {
     }
 }
 
-void WeaselRpcSrv_WsrClose(PWEASEL_CONN_REF pConn) { handle_close(pConn); }
+void WsrClose(PWEASEL_CONN_REF pConn) { handle_close(pConn); }
 
-void WeaselRpcSrv_WsrSend(PWEASEL_CONN pConn, unsigned long cb, unsigned char buf[]) {
+void WsrSend(PWEASEL_CONN pConn, unsigned long cb, unsigned char buf[]) {
     WeaselHandle * h = (WeaselHandle *)pConn;
     WeaselServerConn * c = h ? h->conn : NULL;
     /* 边界越界交给 /robust 的 NDR；这里只做防御性判空。数据帧交给 Rust 服务端入站通道。 */
@@ -330,7 +330,7 @@ void WeaselRpcSrv_WsrSend(PWEASEL_CONN pConn, unsigned long cb, unsigned char bu
 /* 长轮询：取走业务线程 push 的字节。closed=1 表示连接已结束（EOF）；否则返回 cb（0 = 1 s 内无数据）。
  * 不用异常表达 EOF（跨版本语义不稳）；同步超时对 ncalrpc 无效故用切片轮询。
  * https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-rpcmgmtsetcomtimeout */
-void WeaselRpcSrv_WsrReceive(PWEASEL_CONN pConn, unsigned char buf[], unsigned long * pcb,
+void WsrReceive(PWEASEL_CONN pConn, unsigned char buf[], unsigned long * pcb,
                              unsigned long * closed) {
     WeaselHandle * h = (WeaselHandle *)pConn;
     WeaselServerConn * c = h ? h->conn : NULL;
@@ -354,12 +354,12 @@ void WeaselRpcSrv_WsrReceive(PWEASEL_CONN pConn, unsigned char buf[], unsigned l
     *closed = is_closed;
 }
 
-void WeaselRpcSrv_WsrQueryServerPid(handle_t hBinding, unsigned long * pid) {
+void WsrQueryServerPid(handle_t hBinding, unsigned long * pid) {
     (void)hBinding;
     *pid = (unsigned long)GetCurrentProcessId();
 }
 
-void WeaselRpcSrv_WsrPing(handle_t hBinding) { (void)hBinding; }
+void WsrPing(handle_t hBinding) { (void)hBinding; }
 
 /* ---- Rust 服务端调用接口（一律按 id 经表校验，绝不解引用裸指针）--------- */
 

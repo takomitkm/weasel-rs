@@ -484,6 +484,16 @@ impl RpcStream {
         }
     }
 
+    /// 主动断开连接（对齐旧 NamedPipeServer::disconnect 的语义，供测试与主动回收使用）。
+    /// 服务端：标记关闭并唤醒对端 Receive，客户端 reader 得到 EOF；客户端侧为无操作
+    /// （客户端正常关闭走 Drop）。
+    pub fn disconnect(&self) -> io::Result<()> {
+        if self.is_server {
+            unsafe { ffi::weasel_rpc_close_conn(self.conn_id) };
+        }
+        Ok(())
+    }
+
     /// 服务端进程 ID（客户端 connect 时经 WsrQueryServerPid 自报，用于 broker 弱校验）。
     pub fn server_pid(&self) -> u32 {
         self.server_pid

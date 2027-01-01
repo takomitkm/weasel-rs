@@ -477,7 +477,7 @@ mod tests {
             let endpoint = format!("weasel-rs-link-{name}-{}", std::process::id());
             let runtime = Builder::new_current_thread().enable_all().build().unwrap();
             let listener = PipeListener::new(endpoint, true);
-            runtime.block_on(listener.bind()).unwrap();
+            listener.bind().unwrap();
             Self { runtime, listener }
         }
 
