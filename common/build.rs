@@ -204,11 +204,23 @@ fn build_rpc_idl() {
     ] {
         let path = stub_dir.join(generated);
         let meta = std::fs::metadata(&path).ok();
+        // 转储存根文件的关键行（RPC 平台宏与过程定义），CI 日志可直接核对。
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        let keys: Vec<&str> = content
+            .lines()
+            .filter(|l| {
+                l.contains("_RPC_WIN")
+                    || l.contains("WclOpen")
+                    || l.contains("WsrOpen")
+                    || l.contains("__RPC_WIN")
+                    || l.contains("#if defined")
+            })
+            .take(12)
+            .collect();
         println!(
-            "cargo:warning=ncalrpc stub {generated}: {}",
-            meta.as_ref()
-                .map(|m| format!("{} bytes", m.len()))
-                .unwrap_or_else(|| "MISSING".into())
+            "cargo:warning=ncalrpc stub {generated}: {} bytes; keys: {:?}",
+            meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            keys
         );
         assert!(
             meta.map(|m| m.len() > 0).unwrap_or(false),
