@@ -204,24 +204,26 @@ fn build_rpc_idl() {
     ] {
         let path = stub_dir.join(generated);
         let meta = std::fs::metadata(&path).ok();
-        // 转储存根文件的关键行（RPC 平台宏与过程定义），CI 日志可直接核对。
+        // 转储存根中 RPC 平台宏与过程定义附近的行，CI 日志可直接核对预处理条件。
         let content = std::fs::read_to_string(&path).unwrap_or_default();
-        let keys: Vec<&str> = content
-            .lines()
-            .filter(|l| {
-                l.contains("_RPC_WIN")
-                    || l.contains("WclOpen")
-                    || l.contains("WsrOpen")
-                    || l.contains("__RPC_WIN")
-                    || l.contains("#if defined")
+        let lines: Vec<&str> = content.lines().collect();
+        let hits: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| {
+                l.contains("__RPC_WIN") || l.contains("WclOpen") || l.contains("WsrOpen")
             })
-            .take(12)
+            .map(|(i, _)| i)
+            .take(10)
             .collect();
-        println!(
-            "cargo:warning=ncalrpc stub {generated}: {} bytes; keys: {:?}",
-            meta.as_ref().map(|m| m.len()).unwrap_or(0),
-            keys
-        );
+        for i in &hits {
+            let lo = i.saturating_sub(2);
+            let hi = (i + 3).min(lines.len());
+            for (n, l) in lines[lo..hi].iter().enumerate() {
+                println!("cargo:warning=stub {generated}:{}: {}", lo + n + 1, l);
+            }
+            println!("cargo:warning=stub {generated}: ----");
+        }
         assert!(
             meta.map(|m| m.len() > 0).unwrap_or(false),
             "MIDL did not emit {generated}"
