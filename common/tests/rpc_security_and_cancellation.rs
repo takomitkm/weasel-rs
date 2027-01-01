@@ -31,8 +31,9 @@ fn name(component: &str) -> String {
 ///
 /// ncalrpc 的 accept 由 Open 回调驱动，没有 Named Pipe 的“先取消以创建首个实例”步骤。
 async fn pair(server: Arc<RpcServer>) -> (RpcStream, RpcConnection) {
+    let endpoint = server.pipe_name().to_owned();
     let accept = tokio::spawn(async move { server.accept().await });
-    let mut client = RpcStream::connect(server.pipe_name()).unwrap();
+    let mut client = RpcStream::connect(&endpoint).unwrap();
     let connection = accept.await.unwrap().unwrap();
     handshake(&mut client).await;
     (client, connection)
@@ -94,8 +95,9 @@ async fn strict_listeners_reject_wrong_hello_roles() {
                 name(&format!("role-hello-{index}")),
                 local,
             ));
+            let endpoint = server.pipe_name().to_owned();
             let accept = tokio::spawn(async move { server.accept().await });
-            let mut client = RpcStream::connect(server.pipe_name()).unwrap();
+            let mut client = RpcStream::connect(&endpoint).unwrap();
             let connection = accept.await.unwrap().unwrap();
             handshake_as(&mut client, peer, local).await;
             assert!(matches!(
@@ -113,12 +115,16 @@ async fn strict_listeners_reject_wrong_hello_roles() {
 async fn hello_instance_is_stable_across_connections() {
     timeout(DEADLINE, async {
         let server = Arc::new(RpcServer::new(name("hello-instance")));
-        let accept = tokio::spawn(async move { server.accept().await });
-        let mut first = RpcStream::connect(server.pipe_name()).unwrap();
+        let endpoint = server.pipe_name().to_owned();
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move { server.accept().await }
+        });
+        let mut first = RpcStream::connect(&endpoint).unwrap();
         let _first_connection = accept.await.unwrap().unwrap();
         let instance = handshake(&mut first).await;
         let accept = tokio::spawn(async move { server.accept().await });
-        let mut second = RpcStream::connect(server.pipe_name()).unwrap();
+        let mut second = RpcStream::connect(&endpoint).unwrap();
         let _second_connection = accept.await.unwrap().unwrap();
         assert_eq!(handshake(&mut second).await, instance);
     })
@@ -130,8 +136,9 @@ async fn hello_instance_is_stable_across_connections() {
 async fn business_before_hello_is_rejected_and_closes_connection() {
     timeout(DEADLINE, async {
         let server = Arc::new(RpcServer::new(name("missing-hello")));
+        let endpoint = server.pipe_name().to_owned();
         let accept = tokio::spawn(async move { server.accept().await });
-        let mut client = RpcStream::connect(server.pipe_name()).unwrap();
+        let mut client = RpcStream::connect(&endpoint).unwrap();
         let connection = accept.await.unwrap().unwrap();
         // Consume the server hello, but send a business request instead of ours.
         assert!(data_frame::read(&mut client).await.unwrap().is_some());
@@ -199,8 +206,9 @@ async fn refuses_preexisting_listener_and_competing_rpc_listener() {
 async fn cancelling_recv_preserves_partial_header_body_and_following_frame() {
     timeout(DEADLINE, async {
         let server = Arc::new(RpcServer::new(name("cancel-recv")));
+        let endpoint = server.pipe_name().to_owned();
         let accept = tokio::spawn(async move { server.accept().await });
-        let mut client = RpcStream::connect(server.pipe_name()).unwrap();
+        let mut client = RpcStream::connect(&endpoint).unwrap();
         let connection = accept.await.unwrap().unwrap();
         handshake(&mut client).await;
         for (id, split) in [(1, 1), (2, 3), (3, 5)] {
@@ -232,12 +240,16 @@ async fn truncated_frame_fails_only_its_connection() {
     timeout(DEADLINE, async {
         for (index, split) in [(0, 2), (1, 5)] {
             let server = Arc::new(RpcServer::new(name(&format!("truncated-{index}"))));
-            let accept = tokio::spawn(async move { server.accept().await });
-            let mut broken = RpcStream::connect(server.pipe_name()).unwrap();
+            let endpoint = server.pipe_name().to_owned();
+            let accept = tokio::spawn({
+                let server = server.clone();
+                async move { server.accept().await }
+            });
+            let mut broken = RpcStream::connect(&endpoint).unwrap();
             let broken_connection = accept.await.unwrap().unwrap();
             handshake(&mut broken).await;
             let accept = tokio::spawn(async move { server.accept().await });
-            let mut healthy = RpcStream::connect(server.pipe_name()).unwrap();
+            let mut healthy = RpcStream::connect(&endpoint).unwrap();
             let healthy_connection = accept.await.unwrap().unwrap();
             handshake(&mut healthy).await;
             broken.write_all(&frame(1)[..split]).await.unwrap();
@@ -255,12 +267,16 @@ async fn truncated_frame_fails_only_its_connection() {
 async fn simultaneous_connections_keep_frames_and_disconnects_isolated() {
     timeout(DEADLINE, async {
         let server = Arc::new(RpcServer::new(name("isolation")));
-        let accept = tokio::spawn(async move { server.accept().await });
-        let mut first = RpcStream::connect(server.pipe_name()).unwrap();
+        let endpoint = server.pipe_name().to_owned();
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move { server.accept().await }
+        });
+        let mut first = RpcStream::connect(&endpoint).unwrap();
         let first_connection = accept.await.unwrap().unwrap();
         handshake(&mut first).await;
         let accept = tokio::spawn(async move { server.accept().await });
-        let mut second = RpcStream::connect(server.pipe_name()).unwrap();
+        let mut second = RpcStream::connect(&endpoint).unwrap();
         let second_connection = accept.await.unwrap().unwrap();
         handshake(&mut second).await;
         let bytes = frame(11);
