@@ -217,7 +217,7 @@ fn build_rpc_idl() {
     }
 
     // MIDL 生成的 C 存根与 SEH 适配层由 cc 编译；rpcrt4 由系统提供。
-    let build = cc::Build::new();
+    let mut build = cc::Build::new();
     build
         .file(stub_dir.join("weasel_rpc_c.c"))
         .file(stub_dir.join("weasel_rpc_srv_s.c"))
@@ -235,7 +235,8 @@ fn build_rpc_idl() {
         "cargo:warning=ncalrpc cc target={}",
         build.get_compiler().path().display()
     );
-    std::env::set_var("CC_ENABLE_DEBUG_OUTPUT", "1");
+    // SAFETY: build.rs 早期运行期，单线程，无并发读取。
+    unsafe { std::env::set_var("CC_ENABLE_DEBUG_OUTPUT", "1") };
     build.compile("weasel_rpc");
     // rpcrt4：RPC 运行时；advapi32：ConvertSidToStringSidW / 令牌查询。
     println!("cargo:rustc-link-lib=rpcrt4");
