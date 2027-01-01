@@ -209,6 +209,17 @@ fn build_rpc_idl() {
         );
     }
 
+    // 诊断（2027-01-02 CI 实证）：x64 构建里 cl 对 out/win64/weasel_rpc_c.c 报
+    // C4206「translation unit is empty」——文件存在且非空，但全部代码被某个
+    // 预处理器条件剔除。这里把生成文件的 MIDL banner（env= 行）、完整
+    // #if/#elif/#else/#endif/#error 结构图与过程定义行号打出来，定位那个条件。
+    dump_generated_shape(&stub_dir);
+    for var in ["CC", "CXX", "CFLAGS", "AR"] {
+        if let Some(value) = std::env::var_os(var) {
+            println!("cargo:warning=env {var}={}", value.to_string_lossy());
+        }
+    }
+
     // 公共编译开关：/W1 + 抑制 MIDL 存根里的良性警告 + UTF-8 源码。
     let common_flags = ["/W1", "/wd4100", "/wd4189", "/wd4267", "/wd4244", "/utf-8"];
     let rpc_macro = format!("__RPC_{}__", stub_env.to_uppercase());
@@ -228,6 +239,12 @@ fn build_rpc_idl() {
     for flag in common_flags {
         stubs.flag_if_supported(flag);
     }
+    let tool = stubs.get_compiler();
+    println!(
+        "cargo:warning=stub compiler: {} {:?}",
+        tool.path().display(),
+        tool.args()
+    );
     stubs.compile("weasel_rpc_stubs");
 
     let mut shim = cc::Build::new();
@@ -309,6 +326,48 @@ fn audit_archives(bin: Option<&std::path::Path>, out: &std::path::Path) {
         stub_hits > 0,
         "weasel_rpc stub library lacks Wcl* exports: MIDL stub TUs did not contribute symbols"
     );
+}
+
+/// 诊断用：打印 MIDL 生成文件的行数、banner 中 env= 行、完整预处理器条件结构
+/// （#if/#ifdef/#ifndef/#elif/#else/#endif/#error 逐行），以及 Wcl*/Wsr* 过程
+/// 出现位置的行号与上下文。C4206「translation unit is empty」的根因就是这份
+/// 结构里某个条件在目标 cl 下为假，日志直接给出答案。
+fn dump_generated_shape(dir: &std::path::Path) {
+    for name in ["weasel_rpc_c.c", "weasel_rpc_srv_s.c"] {
+        let Ok(bytes) = std::fs::read(dir.join(name)) else {
+            println!("cargo:warning=shape {name}: unreadable");
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let mut printed = 0usize;
+        let mut procs = 0usize;
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let directive = trimmed.starts_with("#if")
+                || trimmed.starts_with("#elif")
+                || trimmed.starts_with("#else")
+                || trimmed.starts_with("#endif")
+                || trimmed.starts_with("#error");
+            if directive && printed < 200 {
+                printed += 1;
+                println!("cargo:warning=guard {name}:{}: {}", index + 1, trimmed);
+            }
+            if (trimmed.starts_with("void Wcl") || trimmed.starts_with("void Wsr")) && procs < 16 {
+                procs += 1;
+                println!("cargo:warning=proc {name}:{}: {}", index + 1, trimmed);
+            }
+            if trimmed.contains("env=") {
+                println!("cargo:warning=banner {name}:{}: {}", index + 1, trimmed);
+            }
+        }
+        println!(
+            "cargo:warning=shape {name}: {} bytes, {} line(s), {} directive(s) printed, {} proc line(s)",
+            bytes.len(),
+            text.lines().count(),
+            printed,
+            procs
+        );
+    }
 }
 
 fn find_midl() -> Option<PathBuf> {
