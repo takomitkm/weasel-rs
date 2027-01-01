@@ -63,7 +63,7 @@ interface WeaselRpc
      * （0 表示 1 s 内无数据，调用方应继续轮询）。 */
     void WclReceive(
         [in] PWEASEL_CONN pConnNotify,
-        [out, size_is(,*pcb)] unsigned char buf[],
+        [out, size_is(WEASEL_RPC_MAX_FRAME), length_is(*pcb)] unsigned char buf[],
         [in, out] unsigned long * pcb,
         [out] unsigned long * closed
         );

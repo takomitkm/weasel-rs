@@ -45,8 +45,9 @@ interface WeaselRpcSrv
 
     void WsrReceive(
         [in] PWEASEL_CONN pConnNotify,
-        [out, size_is(,*pcb)] unsigned char buf[],
-        [in, out] unsigned long * pcb
+        [out, size_is(WEASEL_RPC_MAX_FRAME), length_is(*pcb)] unsigned char buf[],
+        [in, out] unsigned long * pcb,
+        [out] unsigned long * closed
         );
 
     void WsrQueryServerPid(
