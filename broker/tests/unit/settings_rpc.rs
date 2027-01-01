@@ -109,11 +109,9 @@ fn test_paths() -> RuntimePaths {
 
 #[test]
 fn concurrent_queries_and_role_restrictions() {
-    let pipe = weasel_common::ncalrpc::endpoint_name(&format!(
-        "settings-test-{}",
-        std::process::id()
-    ))
-    .unwrap();
+    let pipe =
+        weasel_common::ncalrpc::endpoint_name(&format!("settings-test-{}", std::process::id()))
+            .unwrap();
     let paths = test_paths();
     let service = SettingsService::start_on(
         pipe.clone(),

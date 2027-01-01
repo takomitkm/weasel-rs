@@ -1,4 +1,5 @@
 fn main() {
+    use std::path::PathBuf;
     build_identity();
     build_rpc_idl();
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
@@ -129,7 +130,7 @@ fn build_rpc_idl() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
-    use std::{path::PathBuf, process::Command};
+    use std::process::Command;
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let idl_dir = root.join("rpcidl");
