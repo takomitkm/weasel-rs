@@ -30,6 +30,11 @@
 #include <stdlib.h>
 #include "weasel_rpc.h"
 
+/* MIDL 存根把 RPC 错误（NDR 边界校验、传输失败等）以 SEH 异常 0x80010105 抛出；
+ * 部分 SDK 头把它定义为 EXCEPTION_RPC 宏，部分没有，因此用字面量并注释出处。
+ * 该码对应 RPC_E_SERVERCALL_RETRYLATER 族（winerror.h），是 MIDL 存根异常的惯例码。 */
+#define EXCEPTION_RPC 0x80010105L
+
 /* MIDL 存根的分配器（midl_user_* / MIDL_user_*）统一在 weasel_rpc_server.c 定义；
  * 两个 TU 链入同一静态库，客户端存根引用的分配器符号因此也解析，且不重复定义。 */
 
