@@ -161,7 +161,7 @@ fn build_rpc_idl() {
     // 都能找到 cl.exe。不传 /cpp_cmd：它不接受含空格的路径（会被按空格拆开，
     // 报 C1083 "Cannot open source file: 'Files\Microsoft'"）。
     // 文档：https://learn.microsoft.com/en-us/windows/win32/midl/-cpp-cmd
-    let cl = find_cl().expect("cl.exe (MSVC x64 host toolchain) is required for midl");
+    let cl = msvc_host_bin().expect("cl.exe (MSVC host toolchain) is required for midl");
     if let Some(bin) = cl.parent() {
         let paths = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
@@ -174,6 +174,8 @@ fn build_rpc_idl() {
     // 生成的 win64 存根在 i686 目标上链接缺符号。按目标 env 分目录生成 win64 / win32
     // 两套存根，cc 只编译与 CARGO_CFG_TARGET_ARCH 匹配的一套。
     // 文档：https://learn.microsoft.com/en-us/windows/win32/midl/-env
+    // MIDL 只认 win32|ia64|amd64|win64（/env 文档）；aarch64 属 64 位指针宽度，
+    // 与 amd64 布局一致，用 win64 存根（MIDL 无 arm64 专用 env）。
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let stub_env = match target_arch.as_str() {
         "x86" => "win32",
@@ -259,8 +261,19 @@ fn vs_installation() -> Option<PathBuf> {
         .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
 }
 
-/// 查找 x64 主机版 cl.exe（供 MIDL /cpp_cmd）。
-fn find_cl() -> Option<PathBuf> {
+/// 返回当前宿主/目标组合的 MSVC bin 目录（cl.exe 所在）。
+/// x64/arm64 宿主分别用 Hostx64 与 HostARM64；交叉到 i686 仍由宿主位宽编译。
+fn msvc_host_bin() -> Option<PathBuf> {
+    let (host_dir, target_dir) = match (
+        std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+        std::env::consts::ARCH,
+    ) {
+        (Ok("x86"), "x86_64") => ("Hostx64", "x64"),
+        (Ok("x86"), "aarch64") => ("HostARM64", "ARM64"),
+        (_, "x86_64") => ("Hostx64", "x64"),
+        (_, "aarch64") => ("HostARM64", "ARM64"),
+        _ => return None,
+    };
     let tools = vs_installation()?.join("VC").join("Tools").join("MSVC");
     let mut found: Vec<PathBuf> = std::fs::read_dir(&tools)
         .ok()?
@@ -269,8 +282,8 @@ fn find_cl() -> Option<PathBuf> {
             entry
                 .path()
                 .join("bin")
-                .join("Hostx64")
-                .join("x64")
+                .join(host_dir)
+                .join(target_dir)
                 .join("cl.exe")
         })
         .filter(|path| path.is_file())
