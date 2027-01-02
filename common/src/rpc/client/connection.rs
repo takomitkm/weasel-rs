@@ -151,6 +151,12 @@ async fn run_reader(
                     Err(_) => break,
                 };
                 dispatch_incoming(envelope, &pending, &incoming);
+                // 公平让出：ncalrpc 的 RpcStream 一次可能交付整个大 chunk（例如服务端
+                // 突发推送 2000 个小帧 ≈ 200KB），此时 read_frame 每次都能立刻从内部缓冲
+                // 完成、不会自然挂起 → 本任务会一口气跑完整个 chunk 才让出，订阅者任务被
+                // 饿死，broadcast（容量 64）随之溢出丢帧（bench push-64x2000 实测 Lagged
+                // 后 pushclient 死等）。每帧 yield 一次让订阅者能及时消费。
+                tokio::task::yield_now().await;
             }
         } => {}
     }
