@@ -31,5 +31,5 @@ jobs:
         with:
           save-if: 'false'
 
-      - name: Run two-thread sync probe (nocapture: full timeline)
+      - name: Run two-thread sync probe with nocapture (full timeline)
         run: cargo test -p weasel-common --locked --test rpc_two_thread_probe -- --nocapture
