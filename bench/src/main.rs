@@ -285,7 +285,16 @@ async fn pushclient(
     let mut got = 0usize;
     let mut lagged = 0usize;
     while got < frames {
-        match receiver.recv().await {
+        // 保险：10 秒没有任何入站消息说明订阅丢了帧（Lagged 后 got 永远到不了 frames），
+        // 直接失败退出，避免挂到驱动的 300s 超时。
+        let recv = match tokio::time::timeout(Duration::from_secs(10), receiver.recv()).await {
+            Ok(recv) => recv,
+            Err(_) => {
+                eprintln!("ERR pushclient stalled: got={got}/{frames} lagged={lagged}");
+                std::process::exit(5);
+            }
+        };
+        match recv {
             Ok(envelope) => {
                 if envelope.request_id == 0
                     && matches!(envelope.payload, Some(Payload::LogEvent(_)))
