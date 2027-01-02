@@ -41,6 +41,7 @@ Write-Output "CL_DIR=$clDir"
 
 # 3) midl 自己帮助里关于 /env 的原文（这是"工具自己声明的取值"，与 Learn 页对照）
 Write-Output '===== midl /? 帮助中的 /env 段 ====='
+$ErrorActionPreference = 'Continue'   # midl 把正常输出写 stderr；Stop 会把它们变成终止错误
 $help = & $midl '/?' 2>&1 | Out-String
 $lines = $help -split "`r?`n"
 # 全文落产物：修文档时要拿"工具自述"逐页对照整个 MIDL 参考集，不只 /env。
@@ -63,7 +64,7 @@ foreach ($token in $tokens) {
     # 整串当字面量传给原生程序（参数里连引号和逗号都带上，变量不展开）。必须用
     # 显式数组 + splat（或裸词），二者已在本机用 argsecho 实测确认。
     $midlArgs = @('/nologo', '/target', 'NT62', '/notlb', '/env', $token, '/out', $outDir, $idl)
-    $output = & $midl @midlArgs 2>&1
+    $output = & $midl @midlArgs 2>&1   # 同上：Stop 下 stderr 会变成终止错误
     $code = $LASTEXITCODE
     $stub = Join-Path $outDir 'probe_c.c'
     if ($code -eq 0 -and (Test-Path -LiteralPath $stub)) {
