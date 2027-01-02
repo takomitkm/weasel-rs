@@ -30,7 +30,8 @@ interface WeaselRpcSrv
         [in] handle_t hBinding,
         [in, string] wchar_t endpoint[256],
         [out] PWEASEL_CONN_REF pConnData,
-        [out] PWEASEL_CONN_REF pConnNotify
+        [out] PWEASEL_CONN_REF pConnNotify,
+        [out] unsigned long * status
         );
 
     void WsrClose(
