@@ -1,6 +1,11 @@
 name: Transport bench (Named Pipe vs ncalrpc)
 
-on: workflow_dispatch
+# push 触发（而非 workflow_dispatch）：dispatch 要求 workflow 文件已存在于默认分支。
+# 需要跑一轮基准时，把当前 transport/ncalrpc 推到 bench-run 分支即可。
+on:
+  push:
+    branches:
+      - bench-run
 
 permissions:
   contents: read

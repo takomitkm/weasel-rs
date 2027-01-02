@@ -180,10 +180,16 @@ fn build_rpc_idl() {
     // `#if defined(_M_IA64)` 挖空成 C4206 空 TU、0 符号且不报错——正是 7 个 unresolved 根因。
     // 文档：https://learn.microsoft.com/en-us/windows/win32/midl/-env
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let stub_env = match target_arch.as_str() {
-        "x86" => "win32",
-        "aarch64" => "arm64",
-        _ => "amd64",
+    // 选 env 用 TARGET 三元组而非 target_arch：arm64ec-pc-windows-msvc 走 x64 ABI，
+    // target_arch 报成 x86_64，但 cl -arm64EC 定义 _M_ARM64/_M_ARM64EC 而不是
+    // _M_AMD64——给它 amd64 存根会得到同样的空 TU（arm64 job 实证 Wcl hits: 0）。
+    let target_triple = std::env::var("TARGET").unwrap_or_default();
+    let stub_env = if target_triple.starts_with("i686") || target_arch == "x86" {
+        "win32"
+    } else if target_triple.starts_with("aarch64") || target_triple.starts_with("arm64ec") {
+        "arm64"
+    } else {
+        "amd64"
     };
     let stub_dir = out.join(stub_env);
     let _ = std::fs::create_dir_all(&stub_dir);
@@ -214,12 +220,12 @@ fn build_rpc_idl() {
     }
     // 架构硬自检：MIDL 曾静默生成错架构存根（/env win64 == ia64，整文件被
     // `#if defined(_M_IA64)` 覆盖，目标 cl 下编译成空 TU、0 符号且无错误）。
-    // 判据取 banner 的 `target_arch=`：64 位必须命中本架构（amd64→AMD64、
-    // arm64→ARM64）；win32 是 MIDL 缺省环境、存根无外层守卫串（早前按 _M_IX86
-    // 判定是假阳性），只要求它不是 IA64 即可。任何目标都拒绝 target_arch=IA64。
-    let want_arch = match target_arch.as_str() {
-        "x86" => None,
-        "aarch64" => Some("ARM64"),
+    // banner 的 target_arch 实测映射（SDK 10.0.26100 / MIDL 8.01.0628，
+    // 见 .github/workflows/midl-env-probe.yml 的探针）：
+    //   win32→X86、amd64→AMD64、arm64→ARM64、ia64|win64→IA64、arm32→ARM。
+    let want_arch = match stub_env {
+        "win32" => Some("X86"),
+        "arm64" => Some("ARM64"),
         _ => Some("AMD64"),
     };
     for generated in ["weasel_rpc_c.c", "weasel_rpc_srv_s.c"] {
