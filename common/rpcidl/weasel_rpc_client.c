@@ -99,6 +99,16 @@ void __stdcall weasel_rpc_free_binding(unsigned long long binding) {
     }
 }
 
+/* 复制一个绑定句柄。RPC 绑定句柄不是线程安全的：同一 binding 同时被两个线程发起
+ * 调用会得到 RPC_X_SS_IN_NULL_CONTEXT(1775)。reader 线程（WclReceive 长轮询）与
+ * writer 线程（WclSend）并发，故各自持独立句柄。
+ * 文档：https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-rpcbindingdup */
+unsigned long long __stdcall weasel_rpc_dup_binding(unsigned long long binding) {
+    RPC_BINDING_HANDLE dup = NULL;
+    if (RpcBindingDup((RPC_BINDING_HANDLE)(UINT_PTR)binding, &dup) != RPC_S_OK) return 0;
+    return (unsigned long long)(UINT_PTR)dup;
+}
+
 /* 打开连接（返回两个句柄的整数值 + 服务端自报 PID）。
  * open_status 输出服务端授权结果（0 成功）；返回值为 RPC 传输层状态。 */
 int __stdcall weasel_rpc_open(unsigned long long binding, const unsigned short * endpoint,

@@ -75,6 +75,8 @@ mod ffi {
         // 客户端
         pub fn weasel_rpc_bind(endpoint: *const c_ushort, binding_out: *mut c_ulonglong) -> c_int;
         pub fn weasel_rpc_free_binding(binding: c_ulonglong);
+        /// RpcBindingDup：给 reader 线程独立句柄（RPC binding 非线程安全）。
+        pub fn weasel_rpc_dup_binding(binding: c_ulonglong) -> c_ulonglong;
         pub fn weasel_rpc_open(
             binding: c_ulonglong,
             endpoint: *const c_ushort,
@@ -383,6 +385,8 @@ pub struct RpcStream {
     is_server: bool,
     /// 客户端 RPC 绑定句柄（每个 context-handle 过程都要显式传它）；服务端为 0。
     binding: u64,
+    /// 客户端 reader 线程专用绑定（RpcBindingDup，binding 非线程安全）；服务端为 0。
+    reader_binding: u64,
     /// 客户端数据向 context handle（Send/Close）；服务端为 0。
     conn_data: u64,
     /// 客户端通知向 context handle（Receive/Close），由 Drop 统一关闭；服务端为 0。
@@ -432,6 +436,19 @@ impl RpcStream {
             unsafe { ffi::weasel_rpc_free_binding(binding) };
             return Err(to_io(open_status as i32));
         }
+        // reader 线程与 writer 线程并发用同一 binding 会得到 RPC_X_SS_IN_NULL_CONTEXT
+        // (1775)——RPC binding 句柄非线程安全。给 reader 一份 RpcBindingDup 的独立句柄。
+        // SAFETY: binding 为刚建立的有效句柄。
+        let reader_binding = unsafe { ffi::weasel_rpc_dup_binding(binding) };
+        if reader_binding == 0 {
+            unsafe { ffi::weasel_rpc_close(binding, conn_data) };
+            unsafe { ffi::weasel_rpc_close(binding, conn_notify) };
+            unsafe { ffi::weasel_rpc_free_binding(binding) };
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "RpcBindingDup failed for reader",
+            ));
+        }
         // reader 线程：阻塞在 WclReceive（服务端最多 1 s 切片），灌入通道。
         // 不再在 reader 里关闭句柄/释放绑定——那会与 Drop 的关闭竞争；统一由 Drop 收尾，
         // 保证 binding 存活到所有 send/close 完成。
@@ -448,10 +465,10 @@ impl RpcStream {
                     }
                     let mut len = buf.len() as u32;
                     let mut eof = 0u32;
-                    // SAFETY: buf 在调用期间有效；binding/conn_notify 由 Drop 保证存活到 join 之后。
+                    // SAFETY: buf 在调用期间有效；reader_binding 由 Drop 在 join 后释放。
                     let status = unsafe {
                         ffi::weasel_rpc_receive(
-                            binding,
+                            reader_binding,
                             conn_notify,
                             buf.as_mut_ptr(),
                             &mut len,
@@ -473,6 +490,7 @@ impl RpcStream {
             Ok(handle) => Ok(Self {
                 is_server: false,
                 binding,
+                reader_binding,
                 conn_data,
                 conn_notify,
                 conn_id: 0,
@@ -483,9 +501,10 @@ impl RpcStream {
                 pending: Vec::new(),
             }),
             Err(error) => {
-                // 线程起不来：主线程负责关闭全部句柄与绑定。
+                // 线程起不来：主线程负责关闭全部句柄与两份绑定。
                 unsafe { ffi::weasel_rpc_close(binding, conn_data) };
                 unsafe { ffi::weasel_rpc_close(binding, conn_notify) };
+                unsafe { ffi::weasel_rpc_free_binding(reader_binding) };
                 unsafe { ffi::weasel_rpc_free_binding(binding) };
                 Err(io::Error::new(
                     error.kind(),
@@ -502,6 +521,7 @@ impl RpcStream {
         Self {
             is_server: true,
             binding: 0,
+            reader_binding: 0,
             conn_data: 0,
             conn_notify: 0,
             conn_id,
@@ -660,8 +680,9 @@ impl Drop for RpcStream {
             if let Some(reader) = self.reader.take() {
                 let _ = reader.join();
             }
-            // reader 已停，安全关闭通知向句柄并释放绑定。
-            unsafe { ffi::weasel_rpc_close(self.binding, self.conn_notify) };
+            // reader 已停，安全关闭通知向句柄（它用 reader_binding 收发）并释放两份绑定。
+            unsafe { ffi::weasel_rpc_close(self.reader_binding, self.conn_notify) };
+            unsafe { ffi::weasel_rpc_free_binding(self.reader_binding) };
             unsafe { ffi::weasel_rpc_free_binding(self.binding) };
         }
     }
