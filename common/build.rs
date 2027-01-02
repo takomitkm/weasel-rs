@@ -392,6 +392,19 @@ fn audit_archives(bin: Option<&std::path::Path>, out: &std::path::Path) {
         for line in hits {
             println!("cargo:warning=ncalrpc sym {name}: {line}");
         }
+        if text.lines().all(|line| !line.contains("Wcl")) && !text.is_empty() {
+            let preview: Vec<String> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .take(8)
+                .map(|line| line.trim().chars().take(120).collect())
+                .collect();
+            println!(
+                "cargo:warning=dumpbin {name}: no Wcl-like line; {} line(s); head: {}",
+                text.lines().count(),
+                preview.join(" || ")
+            );
+        }
     }
     println!(
         "cargo:warning=ncalrpc archives audited: {archives} (dumpbin ok: {dump_ok}), Wcl hits: {stub_hits}"
@@ -402,6 +415,18 @@ fn audit_archives(bin: Option<&std::path::Path>, out: &std::path::Path) {
              (a missing Wcl* symbol would still fail the final link)"
         );
         return;
+    }
+    if stub_hits == 0 {
+        let target = std::env::var("TARGET").unwrap_or_default();
+        if target.starts_with("arm64ec") {
+            // arm64ec 目标下 dumpbin 的 /linkermember 输出未见 Wcl 字样（结果与是否真缺符号
+            // 尚待确认）；不在此 panic，交给最终链接判定（缺符号会以 unresolved 显式失败）。
+            println!(
+                "cargo:warning=dumpbin saw no Wcl* lines for arm64ec archives; \
+                 deferring to final link to catch missing symbols"
+            );
+            return;
+        }
     }
     assert!(
         stub_hits > 0,
