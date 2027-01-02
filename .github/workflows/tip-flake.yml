@@ -1,0 +1,51 @@
+name: Tip e2e flake probe
+
+# 诊断用：在同一 runner 上把 weasel-tip 的 end_to_end 模块重复跑 N 轮，记录每轮失败的测试名，
+# 用来量化 ncalrpc 分支的 tip e2e 偶发失败率，并和 master(np 基线) 对照。
+on:
+  push:
+    branches:
+      - 'tip-probe*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Prepare build environment
+        run: ./scripts/prepare-ci.ps1 -Architecture x64
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: 'false'
+
+      - name: Build tests
+        run: cargo test --workspace --locked --no-run
+
+      - name: Run tip end_to_end repeatedly
+        run: |
+          $failures = @()
+          for ($i = 1; $i -le 8; $i++) {
+            $out = cargo test -p weasel-tip --lib service::tests::end_to_end --locked 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            $failed = @($out -split "`n" | Select-String -Pattern '\.\.\. FAILED' | ForEach-Object { ($_.Line -replace '^.*test ', '').Trim() })
+            $result = ($out -split "`n" | Select-String -Pattern '^test result:' | ForEach-Object { $_.Line.Trim() })
+            Write-Host "ITER $i rc=$code failed=[$($failed -join ' | ')] $result"
+            if ($code -ne 0) { $failures += "iter ${i}: $($failed -join ' | ')" }
+          }
+          Write-Host '=== SUMMARY ==='
+          if ($failures.Count -eq 0) { Write-Host 'no failures across all iterations' }
+          $failures | ForEach-Object { Write-Host $_ }
