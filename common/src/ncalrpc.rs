@@ -75,8 +75,6 @@ mod ffi {
         // 客户端
         pub fn weasel_rpc_bind(endpoint: *const c_ushort, binding_out: *mut c_ulonglong) -> c_int;
         pub fn weasel_rpc_free_binding(binding: c_ulonglong);
-        /// RpcBindingDup：给 reader 线程独立句柄（RPC binding 非线程安全）。
-        pub fn weasel_rpc_dup_binding(binding: c_ulonglong) -> c_ulonglong;
         pub fn weasel_rpc_open(
             binding: c_ulonglong,
             endpoint: *const c_ushort,
@@ -385,7 +383,7 @@ pub struct RpcStream {
     is_server: bool,
     /// 客户端 RPC 绑定句柄（每个 context-handle 过程都要显式传它）；服务端为 0。
     binding: u64,
-    /// 客户端 reader 线程专用绑定（RpcBindingDup，binding 非线程安全）；服务端为 0。
+    /// 客户端 reader 线程专用绑定（同端点二次 bind，binding 非线程安全）；服务端为 0。
     reader_binding: u64,
     /// 客户端数据向 context handle（Send/Close）；服务端为 0。
     conn_data: u64,
@@ -437,16 +435,18 @@ impl RpcStream {
             return Err(to_io(open_status as i32));
         }
         // reader 线程与 writer 线程并发用同一 binding 会得到 RPC_X_SS_IN_NULL_CONTEXT
-        // (1775)——RPC binding 句柄非线程安全。给 reader 一份 RpcBindingDup 的独立句柄。
-        // SAFETY: binding 为刚建立的有效句柄。
-        let reader_binding = unsafe { ffi::weasel_rpc_dup_binding(binding) };
-        if reader_binding == 0 {
+        // (1775)——RPC binding 句柄非线程安全。给 reader 单独建一条到同端点的绑定
+        // （context handle 是进程/服务端作用域的，可用另一条同端点绑定收发）。
+        let mut reader_binding = 0u64;
+        // SAFETY: ep 在调用期间有效。
+        let dup_status = unsafe { ffi::weasel_rpc_bind(ep.as_ptr(), &mut reader_binding) };
+        if dup_status != 0 || reader_binding == 0 {
             unsafe { ffi::weasel_rpc_close(binding, conn_data) };
             unsafe { ffi::weasel_rpc_close(binding, conn_notify) };
             unsafe { ffi::weasel_rpc_free_binding(binding) };
             return Err(io::Error::new(
                 io::ErrorKind::Other,
-                "RpcBindingDup failed for reader",
+                "reader binding creation failed",
             ));
         }
         // reader 线程：阻塞在 WclReceive（服务端最多 1 s 切片），灌入通道。
