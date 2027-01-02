@@ -4,6 +4,10 @@ name: MIDL async minimal probe
 # [async] ACF 语法与 /acf 是否真加载，再测真实 WclReceive 签名兼容性。
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'midl_probe/**'
+      - '.github/workflows/midl-async-probe.yml'
 
 permissions:
   contents: read
