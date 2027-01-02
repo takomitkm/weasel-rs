@@ -173,7 +173,12 @@ static RPC_STATUS RPC_ENTRY weasel_rpc_security_cb(RPC_IF_HANDLE if_spec, void *
  * broker 的弱所有权校验）。 */
 static int call_identity(handle_t hBinding, unsigned long * pid, unsigned short * sid_out, unsigned long cap) {
     if (pid) *pid = 0;
-    if (RpcImpersonateClient(hBinding) != RPC_S_OK) return 0;
+    RPC_STATUS imp = RpcImpersonateClient(hBinding);
+    if (imp != RPC_S_OK) {
+        fprintf(stderr, "[weasel-rpc] call_identity: RpcImpersonateClient st=%d hBinding=%p\n",
+                (int)imp, (void *)hBinding);
+        return 0;
+    }
     int ok = 0;
     HANDLE token = NULL;
     if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, FALSE, &token)) {
@@ -187,13 +192,27 @@ static int call_identity(handle_t hBinding, unsigned long * pid, unsigned short 
                     if (wcslen(text) < cap) {
                         wcscpy_s((WCHAR *)sid_out, cap, text);
                         ok = 1;
+                    } else {
+                        fprintf(stderr, "[weasel-rpc] call_identity: sid too long (%zu >= %lu)\n",
+                                wcslen(text), cap);
                     }
                     LocalFree(text);
+                } else {
+                    fprintf(stderr, "[weasel-rpc] call_identity: ConvertSidToStringSidW err=%lu\n",
+                            GetLastError());
                 }
+            } else {
+                fprintf(stderr, "[weasel-rpc] call_identity: TokenUser query failed err=%lu\n",
+                        GetLastError());
             }
             free(sid);
+        } else {
+            fprintf(stderr, "[weasel-rpc] call_identity: needed=%lu sid_out=%p cap=%lu\n",
+                    (unsigned long)needed, (void *)sid_out, cap);
         }
         CloseHandle(token);
+    } else {
+        fprintf(stderr, "[weasel-rpc] call_identity: OpenThreadToken err=%lu\n", GetLastError());
     }
     RpcRevertToSelf();
     if (!ok) return 0;
@@ -278,6 +297,7 @@ void WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
 
     unsigned long pid = 0;
     if (!call_identity(hBinding, &pid, c->client_sid, 128)) {
+        fprintf(stderr, "[weasel-rpc] WsrOpen: call_identity failed\n");
         free(c->queue);
         DeleteCriticalSection(&c->lock);
         free(c);
@@ -288,6 +308,7 @@ void WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
 
     unsigned long long id = table_add(c);
     if (id == 0) {
+        fprintf(stderr, "[weasel-rpc] WsrOpen: table_add failed (table full)\n");
         free(c->queue);
         DeleteCriticalSection(&c->lock);
         free(c);
@@ -296,7 +317,9 @@ void WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
     }
 
     /* per-endpoint SID 白名单由 Rust 判定；拒绝则注销并释放，不抛异常。 */
-    if (!weasel_rpc_on_open(endpoint, id, pid, c->client_sid)) {
+    int allowed = weasel_rpc_on_open(endpoint, id, pid, c->client_sid);
+    fprintf(stderr, "[weasel-rpc] WsrOpen: on_open=%d id=%llu pid=%lu\n", allowed, id, pid);
+    if (!allowed) {
         conn_destroy(c);
         *status = (unsigned long)RPC_S_ACCESS_DENIED;
         return;
@@ -315,6 +338,7 @@ void WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
     hn->conn = c;
     *pConnData = (PWEASEL_CONN)hd;
     *pConnNotify = (PWEASEL_CONN)hn;
+    fprintf(stderr, "[weasel-rpc] WsrOpen: ok data=%p notify=%p\n", (void *)hd, (void *)hn);
 }
 
 /* 句柄关闭的统一收尾：递减引用；归零时通知 Rust 释放入站并销毁 conn。 */
