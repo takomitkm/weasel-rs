@@ -60,14 +60,22 @@ int __stdcall weasel_rpc_bind(const unsigned short * endpoint, unsigned long lon
     __try {
         st = RpcBindingFromStringBindingW(string_binding, &binding);
         if (st == RPC_S_OK) {
+            /* QoS 与已跑通的 C PoC 完全一致（poc-ref/client_lib.cpp，CI 实测可连）：
+             * DEFAULT + DYNAMIC + IMPERSONATE，ServerPrincName 传空串而非 NULL。
+             * 之前写 MUTUAL_AUTH + STATIC + IDENTIFY + NULL 会让所有连接以
+             * ERROR_INVALID_PARAMETER(87) 失败：ncalrpc 是本地协议序列，服务端没有
+             * 可验证主体，强制互认证不成立；而 IDENTIFY 又低于服务端
+             * RpcImpersonateClient 所需的模拟级别。
+             * 文档：https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-rpcbindingsetauthinfoexw
+             *       https://learn.microsoft.com/en-us/windows/win32/rpc/protocol-sequence-constants */
             RPC_SECURITY_QOS qos;
             ZeroMemory(&qos, sizeof(qos));
             qos.Version = RPC_C_SECURITY_QOS_VERSION;
-            qos.Capabilities = RPC_C_QOS_CAPABILITIES_MUTUAL_AUTH;
-            qos.IdentityTracking = RPC_C_QOS_IDENTITY_STATIC;
-            qos.ImpersonationType = RPC_C_IMP_LEVEL_IDENTIFY;
+            qos.Capabilities = RPC_C_QOS_CAPABILITIES_DEFAULT;
+            qos.IdentityTracking = RPC_C_QOS_IDENTITY_DYNAMIC;
+            qos.ImpersonationType = RPC_C_IMP_LEVEL_IMPERSONATE;
             st = RpcBindingSetAuthInfoExW(
-                binding, NULL, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+                binding, (RPC_WSTR)L"", RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
                 RPC_C_AUTHN_WINNT, NULL, RPC_C_AUTHZ_NONE, &qos);
         }
     } __except (GetExceptionCode() == EXCEPTION_RPC ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {

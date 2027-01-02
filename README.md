@@ -51,7 +51,9 @@
 
 ## 有意保留的差异
 
-- **服务端身份**：ncalrpc 互认证是账户级（同用户的伪装服务端无法在 RPC 层区分），
+- **服务端身份**：ncalrpc 是本地协议序列，没有可验证的服务端主体，客户端因此不请求
+  RPC 互认证（`RPC_C_QOS_CAPABILITIES_DEFAULT`；强制 `MUTUAL_AUTH` 会以
+  `ERROR_INVALID_PARAMETER` 失败）。同用户的伪装服务端无法在 RPC 层区分，
   服务端真实身份仍由上层 owner-token 协议核验；`server_pid()` 来自 `WsrQueryServerPid`
   自报值，仅用于 broker 的所有权对照，属弱校验。
 - **有界等待**：同步超时 API（`RpcMgmtSetComTimeout`/`RPC_C_OPT_CALL_TIMEOUT`）对
