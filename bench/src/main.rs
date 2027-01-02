@@ -96,6 +96,12 @@ async fn ping_once(client: &RpcClient, text: &str) -> Result<u64, RpcError> {
     }
 }
 
+/// 有序同步点：Ping 与事件共用同一条 FIFO，服务端回 Pong 前必已排空前序事件。
+async fn sync_ping(client: &RpcClient) -> Result<(), RpcError> {
+    let _ = ping_once(client, "sync").await?;
+    Ok(())
+}
+
 fn percentiles(samples: &mut Vec<u64>) -> (u64, u64) {
     samples.sort_unstable();
     let n = samples.len().max(1) - 1;
@@ -234,17 +240,27 @@ async fn bulk(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let client = connect_retry(endpoint).await?;
     let text = blob(size);
-    for _ in 0..32 {
+    // publish 走有界 FIFO（CLIENT_OUTBOUND_CAPACITY=32），且队满时 weasel 会
+    // *设计性关闭连接*（queue_error: Full -> closed=true + Overloaded），所以不能
+    // 指望"重试恢复"。用远小于容量的突发 + 有序 Ping 同步节流：Ping 与事件共用
+    // 同一条有序出站队列，服务端回 Pong 前必然已排空前序事件，于是下一突发安全。
+    // 两端容量相同（同一份 limits.rs），np 与 rpc 的对比仍公平。
+    const BURST: usize = 16;
+    for _ in 0..BURST {
         let _ = client.publish(log_event(&text));
     }
+    sync_ping(&client).await?;
     let start = Instant::now();
-    let mut sent = 0usize;
+    let mut sent = BURST;
     while sent < frames {
-        match client.publish(log_event(&text)) {
-            Ok(()) => sent += 1,
-            Err(RpcError::Overloaded) => tokio::time::sleep(Duration::from_micros(200)).await,
-            Err(error) => return Err(error.into()),
+        let burst = BURST.min(frames - sent);
+        for _ in 0..burst {
+            client
+                .publish(log_event(&text))
+                .map_err(|e| format!("publish at {sent}: {e:?}"))?;
+            sent += 1;
         }
+        sync_ping(&client).await?;
     }
     println!(
         "SUMMARY bulk {frames} {size} {}",
@@ -295,9 +311,25 @@ async fn pushclient(
 async fn connect(endpoint: &str, cycles: usize) -> Result<(), Box<dyn std::error::Error>> {
     let text = blob(4);
     let mut samples = Vec::with_capacity(cycles);
+    let mut retries = 0usize;
     for index in 0..cycles {
         let start = Instant::now();
-        let client = RpcClient::connect(endpoint).await?;
+        // np 每轮拆/建管道实例，紧接着的重连会短暂遇到"管道不存在"(NotFound/2)，
+        // 属传输实现的瞬时态而非稳态成本。只对 NotFound 做短重试；计时仍是
+        // "从开始到成功建立+一次 Ping" 的墙钟，重试次数单独计数、不塞进样本。
+        let client = loop {
+            match RpcClient::connect(endpoint).await {
+                Ok(client) => break client,
+                Err(RpcError::Io(error))
+                    if error.raw_os_error() == Some(2)
+                        && start.elapsed() < Duration::from_secs(5) =>
+                {
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
         let _ = ping_once(&client, &text).await?;
         client.disconnect().await;
         let micros = start.elapsed().as_micros() as u64;
@@ -306,5 +338,8 @@ async fn connect(endpoint: &str, cycles: usize) -> Result<(), Box<dyn std::error
     }
     let (median, p90) = percentiles(&mut samples);
     println!("SUMMARY connect {cycles} 4 {median} {p90}");
+    if retries > 0 {
+        println!("CONNECT_RETRIES {retries}");
+    }
     Ok(())
 }
