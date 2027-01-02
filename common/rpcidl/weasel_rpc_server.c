@@ -160,40 +160,46 @@ static RPC_STATUS RPC_ENTRY weasel_rpc_security_cb(RPC_BINDING_HANDLE binding, v
 }
 
 /* 采集当前调用的客户端 PID 与令牌用户 SID（ClientPID 仅 ncalrpc，替代 GetNamedPipeClientProcessId）。 */
-static int call_identity(unsigned long * pid, unsigned short * sid_out, unsigned long cap) {
+/* 取调用方身份。hBinding 必传：本接口是 explicit handle（manager 签名带 handle_t），
+ * 没有隐式调用上下文——RpcServerInqCallAttributesW/RpcImpersonateClient 传 NULL 会得到
+ * RPC_X_SS_IN_NULL_CONTEXT(1775)（CI bench 实测）。顺序对齐已跑通的 C PoC：
+ * 先 RpcImpersonateClient 拿令牌用户 SID（安全边界，白名单据此判定），
+ * 再用 hBinding 尽力查询 ClientPID（仅 ncalrpc 支持；失败不影响放行，PID 只用于
+ * broker 的弱所有权校验）。 */
+static int call_identity(handle_t hBinding, unsigned long * pid, unsigned short * sid_out, unsigned long cap) {
+    if (pid) *pid = 0;
+    if (RpcImpersonateClient(hBinding) != RPC_S_OK) return 0;
+    int ok = 0;
+    HANDLE token = NULL;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, FALSE, &token)) {
+        DWORD needed = 0;
+        (void)GetTokenInformation(token, TokenUser, NULL, 0, &needed);
+        if (needed && sid_out && cap) {
+            SID * sid = (SID *)malloc(needed);
+            if (sid && GetTokenInformation(token, TokenUser, sid, needed, &needed)) {
+                LPWSTR text = NULL;
+                if (ConvertSidToStringSidW(sid, &text)) {
+                    if (wcslen(text) < cap) {
+                        wcscpy_s((WCHAR *)sid_out, cap, text);
+                        ok = 1;
+                    }
+                    LocalFree(text);
+                }
+            }
+            free(sid);
+        }
+        CloseHandle(token);
+    }
+    RpcRevertToSelf();
+    if (!ok) return 0;
+    /* ClientPID 尽力而为（仅 ncalrpc）；失败保持 *pid=0，不影响放行。 */
     RPC_CALL_ATTRIBUTES_V2_W attrs;
     ZeroMemory(&attrs, sizeof(attrs));
     attrs.Version = 2;
     attrs.Flags = RPC_QUERY_CLIENT_PID;
-    if (RpcServerInqCallAttributesW(NULL, &attrs) != RPC_S_OK) return 0;
-    if (pid) *pid = (unsigned long)(ULONG_PTR)attrs.ClientPID;
-    if (!sid_out || cap == 0) return attrs.ClientPID ? 1 : 0;
-    if (RpcImpersonateClient(NULL) != RPC_S_OK) return 0;
-    HANDLE token = NULL;
-    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
-        RpcRevertToSelf();
-        return 0;
-    }
-    DWORD needed = 0;
-    (void)GetTokenInformation(token, TokenUser, NULL, 0, &needed);
-    int ok = 0;
-    if (needed) {
-        SID * sid = (SID *)malloc(needed);
-        if (sid && GetTokenInformation(token, TokenUser, sid, needed, &needed)) {
-            LPWSTR text = NULL;
-            if (ConvertSidToStringSidW(sid, &text)) {
-                if (wcslen(text) < cap) {
-                    wcscpy_s((WCHAR *)sid_out, cap, text);
-                    ok = 1;
-                }
-                LocalFree(text);
-            }
-        }
-        free(sid);
-    }
-    CloseHandle(token);
-    RpcRevertToSelf();
-    return ok;
+    if (RpcServerInqCallAttributesW(hBinding, &attrs) == RPC_S_OK)
+        *pid = (unsigned long)(ULONG_PTR)attrs.ClientPID;
+    return 1;
 }
 
 /* ---- 端点生命周期 -------------------------------------------------------
@@ -265,7 +271,7 @@ void WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
     c->slot = 0xFFFFFFFF;
 
     unsigned long pid = 0;
-    if (!call_identity(&pid, c->client_sid, 128)) {
+    if (!call_identity(hBinding, &pid, c->client_sid, 128)) {
         free(c->queue);
         DeleteCriticalSection(&c->lock);
         free(c);
