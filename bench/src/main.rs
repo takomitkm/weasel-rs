@@ -323,14 +323,15 @@ async fn connect(endpoint: &str, cycles: usize) -> Result<(), Box<dyn std::error
     let mut retries = 0usize;
     for index in 0..cycles {
         let start = Instant::now();
-        // np 每轮拆/建管道实例，紧接着的重连会短暂遇到"管道不存在"(NotFound/2)，
-        // 属传输实现的瞬时态而非稳态成本。只对 NotFound 做短重试；计时仍是
-        // "从开始到成功建立+一次 Ping" 的墙钟，重试次数单独计数、不塞进样本。
+        // np 每轮拆/建管道实例，紧接着的重连会短暂遇到"管道不存在"(NotFound/2)；
+        // ncalrpc 对应的是服务端刚起、endpoint 还没注册到 RPC 运行时时的
+        // RPC_S_SERVER_UNAVAILABLE(1722)。两者都是传输瞬时态，同样做短重试；
+        // 计时仍是"从开始到成功建立+一次 Ping"的墙钟，重试次数单独计数、不塞进样本。
         let client = loop {
             match RpcClient::connect(endpoint).await {
                 Ok(client) => break client,
                 Err(RpcError::Io(error))
-                    if error.raw_os_error() == Some(2)
+                    if matches!(error.raw_os_error(), Some(2) | Some(1722))
                         && start.elapsed() < Duration::from_secs(5) =>
                 {
                     retries += 1;
