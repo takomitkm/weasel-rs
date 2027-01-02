@@ -839,6 +839,9 @@ fn a_field_turning_into_a_password_field_is_noticed_by_the_next_key() {
     let desk = Desk::new();
     desk.type_keys("ni ");
     desk.wait_for_text(0, "NI");
+    // 上屏文本出现不等于前序处理已全部落定（composition 收尾/抬起事件 ack 可能在途）；
+    // 等完全空闲再改密码框，否则按键路径可能走异步分支把 key-up 事件发给 server。
+    desk.wait_for("处理完按键", || desk.idle());
     let before = desk.server.keys();
     desk.store().set_password(true);
     desk.store().move_caret(0);
@@ -1461,9 +1464,9 @@ fn a_shortened_preedit_keeps_the_caret_inside() {
     desk.pump();
     desk.store().text_limit.set(2);
     desk.type_keys("nih");
-    desk.wait_for("处理完按键", || {
-        desk.server.keys() == 6 && !desk.has_text_to_write()
-    });
+    // 只等「server 已收 6 键 + 无待写」还不够：host 侧可能还有未应用的 reply/在途输入，
+    // 断言会读到中间态（截短后的 preedit 只写入了一半）。等完全空闲。
+    desk.wait_for("处理完按键", || desk.server.keys() == 6 && desk.idle());
     assert_eq!(desk.text(0), "abnicd");
     assert_eq!(desk.store().selection(), (4, 4));
     assert!(desk.is_composing());
