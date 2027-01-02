@@ -384,6 +384,20 @@ fn noop(endpoint: &str, iterations: usize) -> Result<(), Box<dyn std::error::Err
     use weasel_common::ncalrpc::bench_raw as raw;
     let binding = raw::bind(endpoint)?;
     let freq = raw::qpc_freq() as f64;
+    // 服务端 endpoint 可能还没注册好（进程刚起）：1722 属瞬时态，短暂重试。
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = raw::ping(binding);
+        if status == 0 {
+            break;
+        }
+        if status == 1722 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        eprintln!("ERR noop ping st={status}");
+        std::process::exit(3);
+    }
     for _ in 0..16 {
         let status = raw::ping(binding);
         if status != 0 {
