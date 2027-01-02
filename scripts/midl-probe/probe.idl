@@ -1,0 +1,11 @@
+// probe.idl —— MIDL /env 行为探针用的最小接口。
+// 只含一个带标量参数的过程，目的是让 MIDL 尽快产出 _c.c/_s.c，
+// 便于比较不同 /env 下 banner 的 target_arch、外层 _M_* 守卫与 __RPC_*__ 自检宏。
+[
+    uuid(11111111-2222-3333-4444-555555555555),
+    version(1.0)
+]
+interface Probe
+{
+    long ProbeAdd([in] long a, [in] long b);
+};
