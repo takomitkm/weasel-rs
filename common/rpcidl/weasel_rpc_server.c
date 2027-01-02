@@ -134,15 +134,20 @@ static void table_remove(WeaselServerConn * c) {
 }
 
 /* RPC_IF_CALLBACK_FN 必须以 RPC_ENTRY 声明（RpcServerRegisterIfEx Remarks）。 */
-static RPC_STATUS RPC_ENTRY weasel_rpc_security_cb(RPC_BINDING_HANDLE binding, void * arg) {
-    (void)arg;
+/* 安全回调的正确签名是 (RPC_IF_HANDLE if_spec, void* client_binding)（见 PoC
+ * poc_security_callback，及 RpcServerRegisterIfEx 的 SecurityCallback 形参约定）：
+ * 第一个参数是接口句柄、第二个才是客户端绑定。早前误把第一个当 binding 传给
+ * RpcServerInqCallAttributesW，导致每次 "InqCallAttributes failed"。 */
+static RPC_STATUS RPC_ENTRY weasel_rpc_security_cb(RPC_IF_HANDLE if_spec, void * arg) {
+    (void)if_spec;
+    RPC_BINDING_HANDLE binding = (RPC_BINDING_HANDLE)arg;
+    if (!binding) return RPC_S_OK;
     RPC_CALL_ATTRIBUTES_V2_W attrs;
     ZeroMemory(&attrs, sizeof(attrs));
     attrs.Version = 2;
     /* 不在回调里请求 RPC_QUERY_CLIENT_PID：ClientPID 属调用执行期属性
      * （RpcImpersonateClient 上下文内才就绪，见 call_identity），在安全回调阶段查询
-     * 会失败——CI 实测每个连接都 "InqCallAttributes failed" 被拒成 ACCESS_DENIED。
-     * 这里只查基础字段（NullSession）。 */
+     * 会失败。这里只查基础字段（NullSession）。 */
     attrs.Flags = 0;
     /* 查询失败不 fail-closed：安全底线由注册时的 RPC_IF_ALLOW_SECURE_ONLY（拒绝匿名/未认证）
      * + manager 侧令牌用户 SID 白名单 + ncalrpc 恒 PKT_PRIVACY 保证，回调只做尽力而为的空会话拦截。 */
