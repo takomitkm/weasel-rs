@@ -253,6 +253,7 @@ void WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
     *status = 0;
     *pConnData = NULL;
     *pConnNotify = NULL;
+    fprintf(stderr, "[weasel-rpc] WsrOpen enter\n");
 
     WeaselServerConn * c = (WeaselServerConn *)calloc(1, sizeof(*c));
     if (!c) { *status = ERROR_NOT_ENOUGH_MEMORY; return; }
