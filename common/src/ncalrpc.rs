@@ -91,14 +91,32 @@ mod ffi {
             data: *const c_uchar,
             len: c_ulong,
         ) -> c_int;
-        pub fn weasel_rpc_receive(
+        // 异步 Receive（[async] WclReceive）：begin 发起，event 取事件句柄，
+        // wait 完成并回收 [out]，cancel 取消并释放。buf/inout_len/eof_out 需在
+        // begin..wait 期间由调用方持有。
+        pub fn weasel_rpc_receive_begin(
             binding: c_ulonglong,
             conn_notify: c_ulonglong,
             data: *mut c_uchar,
             inout_len: *mut c_ulong,
             eof_out: *mut c_ulong,
+            state_out: *mut c_ulonglong,
         ) -> c_int;
+        pub fn weasel_rpc_receive_event(state: c_ulonglong) -> c_ulonglong;
+        pub fn weasel_rpc_receive_wait(state: c_ulonglong) -> c_int;
+        pub fn weasel_rpc_receive_cancel(state: c_ulonglong);
         pub fn weasel_rpc_ping(binding: c_ulonglong) -> c_int;
+        // 事件/等待（连接线程双等待留在 C，Rust 不引 windows crate）。
+        pub fn weasel_rpc_event_new(manual_reset: c_int) -> c_ulonglong;
+        pub fn weasel_rpc_event_set(handle: c_ulonglong);
+        pub fn weasel_rpc_event_reset(handle: c_ulonglong);
+        pub fn weasel_rpc_event_close(handle: c_ulonglong);
+        pub fn weasel_rpc_wait(
+            handles: *const c_ulonglong,
+            count: c_int,
+            wait_all: c_int,
+            ms: c_ulong,
+        ) -> c_int;
     }
 }
 

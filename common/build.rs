@@ -138,6 +138,7 @@ fn build_rpc_idl() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
     for changed in [
         "weasel_rpc.idl",
+        "weasel_rpc.acf",
         "weasel_rpc_srv.idl",
         "weasel_rpc_client.c",
         "weasel_rpc_server.c",

@@ -27,6 +27,7 @@
 #include <rpc.h>
 #include <rpcndr.h>
 #include <rpcdce.h>
+#include <rpcasync.h> /* RPC_ASYNC_STATE + RpcAsync* */
 #include <stdio.h> /* fprintf(stderr) 诊断 */
 #include <stdlib.h>
 #include "weasel_rpc.h"
@@ -151,19 +152,107 @@ int __stdcall weasel_rpc_send(unsigned long long binding, unsigned long long con
     return (int)st;
 }
 
-/* 从通知向句柄取服务端推送。返回 0 且 *eof==1 表示连接结束；
- * 返回 0 且 *eof==0 时 *inout_len 为可用字节数（0 = 1 s 内无数据，应继续轮询）。 */
-int __stdcall weasel_rpc_receive(unsigned long long binding, unsigned long long conn_notify, unsigned char * data,
-                       unsigned long * inout_len, unsigned long * eof_out) {
-    RPC_STATUS st;
-    *eof_out = 0;
-    WRAP_RPC(WclReceive((handle_t)(UINT_PTR)binding, (PWEASEL_CONN)(UINT_PTR)conn_notify, data, inout_len, eof_out));
-    if (st != RPC_S_OK) fprintf(stderr, "[weasel-rpc] client WclReceive st=%d\n", (int)st);
-    return (int)st;
+/* 异步 Receive（[async] WclReceive，见 weasel_rpc.acf）。拆成 begin / wait / cancel，
+ * 使 reader 连接线程能在异步 Receive 挂起期间在同一 binding 上继续同步 Send
+ * （MS async 示例明确演示：异步调用 pending 时可在同一 if handle 上同步调用）。
+ * [out] 参数（buf/inout_len/eof_out）必须在 begin 到 wait 期间保持有效——由 Rust 调用方持有。
+ * 文档：https://learn.microsoft.com/en-us/windows/win32/rpc/making-the-asynchronous-call
+ *       https://learn.microsoft.com/en-us/windows/win32/api/rpcasync/nf-rpcasync-rpcasynccompletecall */
+
+/* 发起一次异步 Receive。成功返回 0 并通过 *state_out 交出异步状态句柄；
+ * 非 0 表示未能发起（调用方无需 wait/cancel）。 */
+int __stdcall weasel_rpc_receive_begin(unsigned long long binding, unsigned long long conn_notify,
+                       unsigned char * data, unsigned long * inout_len, unsigned long * eof_out,
+                       unsigned long long * state_out) {
+    *state_out = 0;
+    RPC_ASYNC_STATE * st = (RPC_ASYNC_STATE *)malloc(sizeof(RPC_ASYNC_STATE));
+    if (!st) return (int)RPC_S_NOT_ENOUGH_MEMORY;
+    RPC_STATUS rs = RpcAsyncInitializeHandle(st, sizeof(RPC_ASYNC_STATE));
+    if (rs != RPC_S_OK) { free(st); return (int)rs; }
+    st->NotificationType = RpcNotificationTypeEvent;
+    st->u.hEvent = CreateEventW(NULL, FALSE, FALSE, NULL); /* auto-reset */
+    if (st->u.hEvent == NULL) { free(st); return (int)RPC_S_ERROR; }
+    *state_out = (unsigned long long)(UINT_PTR)st;
+    RPC_STATUS stt = RPC_S_OK;
+    __try {
+        /* [async] 生成的存根首参为 RPC_ASYNC_STATE*；调用立即返回（RPC_S_Synchronous 或异步）。 */
+        WclReceive(st, (handle_t)(UINT_PTR)binding, (PWEASEL_CONN)(UINT_PTR)conn_notify,
+                   data, inout_len, eof_out);
+    } __except (GetExceptionCode() == EXCEPTION_RPC ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        stt = (RPC_STATUS)GetExceptionCode();
+    }
+    if (stt != RPC_S_OK) {
+        /* 发起阶段即异常：不会有后续完成，直接回收，调用方无需 wait/cancel。 */
+        CloseHandle(st->u.hEvent);
+        free(st);
+        *state_out = 0;
+        return (int)stt;
+    }
+    return 0;
+}
+
+/* 取出 Receive 句柄的事件，供 WaitForMultipleObjects 与「有写要发」事件一起等待。 */
+unsigned long long __stdcall weasel_rpc_receive_event(unsigned long long state_ll) {
+    RPC_ASYNC_STATE * st = (RPC_ASYNC_STATE *)(UINT_PTR)state_ll;
+    return st ? (unsigned long long)(UINT_PTR)st->u.hEvent : 0;
+}
+
+/* 等待发起的异步 Receive 完成并回收其 [out] 结果。返回原调用的 RPC 状态
+ * （0 = 成功；此时 *inout_len/*eof_out 已由 RpcAsyncCompleteCall 填好）。 */
+int __stdcall weasel_rpc_receive_wait(unsigned long long state_ll) {
+    RPC_ASYNC_STATE * st = (RPC_ASYNC_STATE *)(UINT_PTR)state_ll;
+    if (!st) return (int)RPC_S_INVALID_ASYNC_HANDLE;
+    RPC_STATUS reply = RPC_S_OK;
+    RPC_STATUS rs = RpcAsyncCompleteCall(st, &reply);
+    if (rs != RPC_S_OK) reply = rs; /* 完成本身失败（含取消）用其状态 */
+    return (int)reply;
+}
+
+/* 取消一次挂起的异步 Receive（用于关闭/唤醒），随后完成并释放句柄。 */
+void __stdcall weasel_rpc_receive_cancel(unsigned long long state_ll) {
+    RPC_ASYNC_STATE * st = (RPC_ASYNC_STATE *)(UINT_PTR)state_ll;
+    if (!st) return;
+    RpcAsyncCancelCall(st, TRUE);
+    RPC_STATUS reply = RPC_S_OK;
+    RpcAsyncCompleteCall(st, &reply); /* 释放存根内部状态 */
+    if (st->u.hEvent) CloseHandle(st->u.hEvent);
+    free(st);
 }
 
 int __stdcall weasel_rpc_ping(unsigned long long binding) {
     RPC_STATUS st;
     WRAP_RPC(WclPing((handle_t)(UINT_PTR)binding));
     return (int)st;
+}
+
+/* 事件/等待包装：把连接线程的双等待（异步 Receive 事件 + 「有写要发」事件 + 关闭事件）
+ * 留在 C 侧，Rust 不必引 windows crate。返回句柄以 unsigned long long 交出。 */
+unsigned long long __stdcall weasel_rpc_event_new(int manual_reset) {
+    HANDLE h = CreateEventW(NULL, manual_reset ? TRUE : FALSE, FALSE, NULL);
+    return (unsigned long long)(UINT_PTR)h;
+}
+
+void __stdcall weasel_rpc_event_set(unsigned long long handle) {
+    if (handle) SetEvent((HANDLE)(UINT_PTR)handle);
+}
+
+void __stdcall weasel_rpc_event_reset(unsigned long long handle) {
+    if (handle) ResetEvent((HANDLE)(UINT_PTR)handle);
+}
+
+void __stdcall weasel_rpc_event_close(unsigned long long handle) {
+    if (handle) CloseHandle((HANDLE)(UINT_PTR)handle);
+}
+
+/* 等待一组事件（wait_all=0 即任一到）。返回 0..n-1 = 命中的下标；
+ * -1 = 超时；-2 = 错误。ms 为 INFINITE 时传 0xFFFFFFFF。 */
+int __stdcall weasel_rpc_wait(unsigned long long * handles, int count, int wait_all,
+                              unsigned long ms) {
+    HANDLE arr[MAXIMUM_WAIT_OBJECTS];
+    if (count <= 0 || count > MAXIMUM_WAIT_OBJECTS) return -2;
+    for (int i = 0; i < count; i++) arr[i] = (HANDLE)(UINT_PTR)handles[i];
+    DWORD r = WaitForMultipleObjects((DWORD)count, arr, wait_all ? TRUE : FALSE, ms);
+    if (r >= WAIT_OBJECT_0 && r < WAIT_OBJECT_0 + (DWORD)count) return (int)(r - WAIT_OBJECT_0);
+    if (r == WAIT_TIMEOUT) return -1;
+    return -2;
 }
