@@ -120,6 +120,12 @@ def run_pair(exe: str, transport: str, scenario: str, frames: int, size: int,
         _, totals, _ = parse_output(server_out or "")
         if "pushsend" in totals:
             result["totals"]["pushsend"] = totals["pushsend"]
+    # 客户端失败时把服务端 stderr 尾部一并带出（含 [weasel-rpc] deny(...) 行），
+    # 否则一个笼统的 rc=5 无法区分是 call_identity 失败还是 SID 白名单拒绝。
+    if result["error"] and server_out:
+        deny = [ln for ln in server_out.splitlines() if "weasel-rpc" in ln]
+        tail = (deny[-4:] or server_out.strip().splitlines()[-4:])
+        result["error"] += " | server: " + " ;; ".join(t.strip() for t in tail)
     return result
 
 
