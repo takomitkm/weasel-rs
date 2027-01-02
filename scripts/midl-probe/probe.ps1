@@ -70,8 +70,8 @@ foreach ($token in $tokens) {
             $token, $code, $size, ($banner -replace '\s+', ' ').Trim(), ($guard -replace '\s+', ' ').Trim(), ($rpc -replace '\s+', ' ').Trim())
     }
     else {
-        $firstLine = ($output | Select-Object -First 1)
-        Write-Output ("ROW|token={0}|exit={1}|FAILED|firstline={2}" -f $token, $code, ("$firstLine" -replace '\s+', ' ').Trim())
+        Write-Output ("ROW|token={0}|exit={1}|FAILED|lines={2}" -f $token, $code, (@($output).Count))
+        @($output) | Select-Object -First 12 | ForEach-Object { Write-Output ("OUT[{0}]|{1}" -f $token, ("$_" -replace '\s+', ' ').Trim()) }
     }
 }
 

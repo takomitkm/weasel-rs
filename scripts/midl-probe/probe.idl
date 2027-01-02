@@ -1,6 +1,8 @@
-// probe.idl —— MIDL /env 行为探针用的最小接口。
-// 只含一个带标量参数的过程，目的是让 MIDL 尽快产出 _c.c/_s.c，
-// 便于比较不同 /env 下 banner 的 target_arch、外层 _M_* 守卫与 __RPC_*__ 自检宏。
+// probe.idl -- minimal interface for the MIDL /env behaviour probe.
+// One scalar-only procedure is enough to make MIDL emit probe_c.c/probe_s.c so the
+// probe can compare banner target_arch, the outer _M_* guard and the __RPC_*__
+// self-check macro across /env tokens. Keep this file ASCII-only: MIDL's lexer and
+// the cl preprocessor it drives are not given an explicit source-charset switch.
 [
     uuid(11111111-2222-3333-4444-555555555555),
     version(1.0)
