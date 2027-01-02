@@ -139,11 +139,14 @@ static RPC_STATUS RPC_ENTRY weasel_rpc_security_cb(RPC_BINDING_HANDLE binding, v
     RPC_CALL_ATTRIBUTES_V2_W attrs;
     ZeroMemory(&attrs, sizeof(attrs));
     attrs.Version = 2;
-    attrs.Flags = RPC_QUERY_CLIENT_PID; /* 仅 ncalrpc 支持 */
-    if (RpcServerInqCallAttributesW(binding, &attrs) != RPC_S_OK) {
-        fprintf(stderr, "[weasel-rpc] deny(security-cb): InqCallAttributes failed\n");
-        return RPC_S_ACCESS_DENIED;
-    }
+    /* 不在回调里请求 RPC_QUERY_CLIENT_PID：ClientPID 属调用执行期属性
+     * （RpcImpersonateClient 上下文内才就绪，见 call_identity），在安全回调阶段查询
+     * 会失败——CI 实测每个连接都 "InqCallAttributes failed" 被拒成 ACCESS_DENIED。
+     * 这里只查基础字段（NullSession）。 */
+    attrs.Flags = 0;
+    /* 查询失败不 fail-closed：安全底线由注册时的 RPC_IF_ALLOW_SECURE_ONLY（拒绝匿名/未认证）
+     * + manager 侧令牌用户 SID 白名单 + ncalrpc 恒 PKT_PRIVACY 保证，回调只做尽力而为的空会话拦截。 */
+    if (RpcServerInqCallAttributesW(binding, &attrs) != RPC_S_OK) return RPC_S_OK;
     if (attrs.NullSession != 0) {
         fprintf(stderr, "[weasel-rpc] deny(security-cb): null session\n");
         return RPC_S_ACCESS_DENIED;
