@@ -166,12 +166,12 @@ int __stdcall weasel_rpc_receive_begin(unsigned long long binding, unsigned long
                        unsigned long long * state_out) {
     *state_out = 0;
     RPC_ASYNC_STATE * st = (RPC_ASYNC_STATE *)malloc(sizeof(RPC_ASYNC_STATE));
-    if (!st) return (int)RPC_S_NOT_ENOUGH_MEMORY;
+    if (!st) return -1;
     RPC_STATUS rs = RpcAsyncInitializeHandle(st, sizeof(RPC_ASYNC_STATE));
     if (rs != RPC_S_OK) { free(st); return (int)rs; }
     st->NotificationType = RpcNotificationTypeEvent;
     st->u.hEvent = CreateEventW(NULL, FALSE, FALSE, NULL); /* auto-reset */
-    if (st->u.hEvent == NULL) { free(st); return (int)RPC_S_ERROR; }
+    if (st->u.hEvent == NULL) { free(st); return -2; }
     *state_out = (unsigned long long)(UINT_PTR)st;
     RPC_STATUS stt = RPC_S_OK;
     __try {
@@ -201,7 +201,7 @@ unsigned long long __stdcall weasel_rpc_receive_event(unsigned long long state_l
  * （0 = 成功；此时 *inout_len/*eof_out 已由 RpcAsyncCompleteCall 填好）。 */
 int __stdcall weasel_rpc_receive_wait(unsigned long long state_ll) {
     RPC_ASYNC_STATE * st = (RPC_ASYNC_STATE *)(UINT_PTR)state_ll;
-    if (!st) return (int)RPC_S_INVALID_ASYNC_HANDLE;
+    if (!st) return -3;
     RPC_STATUS reply = RPC_S_OK;
     RPC_STATUS rs = RpcAsyncCompleteCall(st, &reply);
     if (rs != RPC_S_OK) reply = rs; /* 完成本身失败（含取消）用其状态 */
