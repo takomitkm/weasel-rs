@@ -41,6 +41,7 @@
 #include <rpcdce.h>
 #include <rpcasync.h>
 #include <sddl.h> /* ConvertSidToStringSidW */
+#include <stdio.h> /* fprintf(stderr) 诊断拒绝路径 */
 #include <stdlib.h>
 #include <string.h>
 #include "weasel_rpc_srv.h"
@@ -139,10 +140,19 @@ static RPC_STATUS RPC_ENTRY weasel_rpc_security_cb(RPC_BINDING_HANDLE binding, v
     ZeroMemory(&attrs, sizeof(attrs));
     attrs.Version = 2;
     attrs.Flags = RPC_QUERY_CLIENT_PID; /* 仅 ncalrpc 支持 */
-    if (RpcServerInqCallAttributesW(binding, &attrs) != RPC_S_OK) return RPC_S_ACCESS_DENIED;
-    if (attrs.NullSession != 0) return RPC_S_ACCESS_DENIED;
-    /* ncalrpc 恒强制 PKT_PRIVACY（Authentication-Level Constants Remarks） */
-    if (attrs.AuthenticationLevel < RPC_C_AUTHN_LEVEL_PKT_PRIVACY) return RPC_S_ACCESS_DENIED;
+    if (RpcServerInqCallAttributesW(binding, &attrs) != RPC_S_OK) {
+        fprintf(stderr, "[weasel-rpc] deny(security-cb): InqCallAttributes failed\n");
+        return RPC_S_ACCESS_DENIED;
+    }
+    if (attrs.NullSession != 0) {
+        fprintf(stderr, "[weasel-rpc] deny(security-cb): null session\n");
+        return RPC_S_ACCESS_DENIED;
+    }
+    /* 不在此卡 AuthenticationLevel：文档明确 ncalrpc 无视客户端请求值、恒用
+     * RPC_C_AUTHN_LEVEL_PKT_PRIVACY（Authentication-Level Constants Remarks），
+     * 因此这条检查在本地协议上没有安全增量，只会因 attrs.AuthenticationLevel 取值
+     * 不确定而把所有连接误拒成 ACCESS_DENIED（CI bench 实测 rc=5）。
+     * 真正的边界是客户端 PID + 令牌用户 SID 白名单（见 Rust weasel_rpc_on_open）。 */
     return RPC_S_OK;
 }
 

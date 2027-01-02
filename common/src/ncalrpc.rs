@@ -151,6 +151,8 @@ pub extern "C" fn weasel_rpc_on_open(
     let sid = unsafe { read_utf16_bounded(caller_sid, 128) };
     let mut map = acceptors().lock().unwrap_or_else(|p| p.into_inner());
     let Some(acceptor) = map.get_mut(&name) else {
+        // 诊断（否则客户端只看到一个笼统的 ACCESS_DENIED/5）：端点没有对应监听器。
+        eprintln!("[weasel-rpc] deny(on_open): no listener for endpoint {name:?}");
         return 0;
     };
     if !acceptor
@@ -158,6 +160,10 @@ pub extern "C" fn weasel_rpc_on_open(
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(&sid))
     {
+        eprintln!(
+            "[weasel-rpc] deny(on_open): caller sid {sid:?} not in allowlist {:?}",
+            acceptor.allowed_sids
+        );
         return 0;
     }
     // 授权通过：立刻登记入站通道，再交给 accept()。

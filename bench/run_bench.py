@@ -19,6 +19,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Windows 控制台默认 cp1252，print 中文（summary 表格）会 UnicodeEncodeError。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 CREATION = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 # (scenario, frames/iterations, payload_size_bytes)
