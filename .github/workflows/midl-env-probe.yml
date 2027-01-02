@@ -2,8 +2,12 @@ name: MIDL /env probe (SDK ground truth)
 
 # 一次性探针：在带 Windows SDK 的 runner 上实跑 midl，取 /env 各 token 的真实行为。
 # 证据用于 common/build.rs 的架构映射与 MS Learn /env 文档缺漏的修订。
+# 用 push 触发：新增的 workflow 文件在触发它的那次 push 上即生效，
+# 无需先落到默认分支（workflow_dispatch 会要求在默认分支存在）。
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - midl-env-probe
 
 permissions:
   contents: read
