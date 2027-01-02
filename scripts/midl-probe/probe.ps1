@@ -69,12 +69,14 @@ foreach ($token in $tokens) {
     $stub = Join-Path $outDir 'probe_c.c'
     if ($code -eq 0 -and (Test-Path -LiteralPath $stub)) {
         $text = Get-Content -LiteralPath $stub -Raw -Encoding utf8
-        $banner = ($text -split "`r?`n" | Where-Object { $_ -match 'target_arch=' } | Select-Object -First 1)
-        $guard = ($text -split "`r?`n" | Where-Object { $_ -match '^\s*#if\s+defined\(_M_' } | Select-Object -First 1)
-        $rpc = ($text -split "`r?`n" | Where-Object { $_ -match '^\s*#if\s+!defined\(__RPC_' } | Select-Object -First 1)
+        # win32/arm32 存根可能没有外层 #if defined(_M_*) 守卫，Where-Object 返回空数组；
+        # 统一 [string] 转换再 Trim，避免 [System.Object[]] 无 Trim 方法。
+        $banner = [string]($text -split "`r?`n" | Where-Object { $_ -match 'target_arch=' } | Select-Object -First 1)
+        $guard = [string]($text -split "`r?`n" | Where-Object { $_ -match '^\s*#if\s+defined\(_M_' } | Select-Object -First 1)
+        $rpc = [string]($text -split "`r?`n" | Where-Object { $_ -match '^\s*#if\s+!defined\(__RPC_' } | Select-Object -First 1)
         $size = (Get-Item -LiteralPath $stub).Length
         Write-Output ("ROW|token={0}|exit={1}|size={2}|banner={3}|guard={4}|rpcmacro={5}" -f `
-            $token, $code, $size, ($banner -replace '\s+', ' ').Trim(), ($guard -replace '\s+', ' ').Trim(), ($rpc -replace '\s+', ' ').Trim())
+            $token, $code, $size, (($banner -replace '\s+', ' ').Trim()), (($guard -replace '\s+', ' ').Trim()), (($rpc -replace '\s+', ' ').Trim()))
     }
     else {
         Write-Output ("ROW|token={0}|exit={1}|FAILED|lines={2}" -f $token, $code, (@($output).Count))
