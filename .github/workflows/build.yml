@@ -28,8 +28,6 @@ jobs:
         shell: pwsh
     env:
       CARGO_TERM_COLOR: always
-      # 临时诊断：tip wait() 超时/耗时打点（排查 ncalrpc 分支 2 个 tip e2e 失败）
-      WEASEL_TIP_DEBUG: "1"
     steps:
       - name: Check out source
         uses: actions/checkout@v7

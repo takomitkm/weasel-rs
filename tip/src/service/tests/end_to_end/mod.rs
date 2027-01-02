@@ -182,6 +182,20 @@ impl Desk {
         self.documents[document].store.text()
     }
 
+    /// 等待「完全空闲」：除 [`Session::is_settled`] 外，还要求没有在途的待确认输入
+    /// （含 `Input::Event`，如按键抬起事件）。
+    ///
+    /// `Keyboard::key_down` 的 `is_idle` 用 `has_pending()`（把 `Input::Event` 也算在内）决定
+    /// 走「空闲 → 同步等 Server 判定」的 `Wait` 路径还是异步入队的 `Eat` 路径；而 `is_settled()`
+    /// 允许 `Input::Event` 在途。若测试在抬起事件的确认尚未返回时立刻按下下一个键，`key_down`
+    /// 会走异步路径，紧随其后的同步断言（text/keys）就可能失败——ncalrpc 传输的往返
+    /// （~230µs）比 Named Pipe（~40µs）慢，这个窗口会被踩到（CI 偶发）。等待时多要求
+    /// `!has_pending()` 即可消除竞态；断言本身不变。
+    fn idle(&self) -> bool {
+        let session = self.service.session.try_lock().unwrap();
+        session.is_settled() && !session.keyboard().has_pending()
+    }
+
     fn tip(&self) -> TfClientId {
         let clients: ITfClientId = self.thread_mgr.cast().unwrap();
         unsafe { clients.GetClientId(&CLSID_TIP) }.unwrap()
@@ -440,10 +454,7 @@ fn a_key_handled_by_the_engine_does_not_reach_the_host() {
     desk.wait_for_text(0, "ni");
     desk.press(F4);
     desk.wait_for("处理完 F4", || {
-        desk.service
-            .session
-            .try_lock()
-            .is_ok_and(|s| s.is_settled())
+        desk.idle()
     });
     assert_eq!(desk.text(0), "ni");
     assert!(desk.is_composing());
@@ -677,7 +688,7 @@ fn a_replayed_key_never_becomes_a_shortcut() {
     desk.store().set_editing(Editing::Allowed);
     desk.wait_for_text(0, "NI");
     desk.wait_for("处理完 Enter", || {
-        desk.service.session.try_lock().unwrap().is_settled()
+        desk.idle()
     });
     system::hold(None);
     desk.type_keys("a ");
@@ -899,7 +910,7 @@ fn a_field_turning_into_a_password_field_while_composing_is_noticed_by_the_next_
         desk.type_keys("ni");
         desk.wait_for_text(0, "ni");
         desk.wait_for("处理完按键", || {
-            desk.service.session.try_lock().unwrap().is_settled()
+            desk.idle()
         });
         let before = desk.server.keys();
         desk.store().set_password(true);
@@ -920,7 +931,7 @@ fn a_password_scope_set_without_moving_the_caret_is_noticed_by_the_next_key() {
     desk.type_keys("ni");
     desk.wait_for_text(0, "ni");
     desk.wait_for("处理完按键", || {
-        desk.server.keys() == 4 && desk.service.session.try_lock().unwrap().is_settled()
+        desk.server.keys() == 4 && desk.idle()
     });
     desk.store().turn_into_password();
     assert!(!desk.key_down_callback(b'X'.into(), true));
@@ -936,7 +947,7 @@ fn a_changed_scope_that_cannot_be_read_keeps_keys_with_the_host() {
     desk.type_keys("n");
     desk.wait_for_text(0, "n");
     desk.wait_for("处理完按键", || {
-        desk.server.keys() == 2 && desk.service.session.try_lock().unwrap().is_settled()
+        desk.server.keys() == 2 && desk.idle()
     });
     let state = desk.service.focused_state().unwrap().unwrap();
     assert!(state.secure_field_known.load(Ordering::Acquire));
@@ -956,7 +967,7 @@ fn a_field_turning_into_a_password_field_while_a_key_is_checked_keeps_the_key() 
     desk.type_keys("n");
     desk.wait_for_text(0, "n");
     desk.wait_for("处理完按键", || {
-        desk.server.keys() == 2 && desk.service.session.try_lock().unwrap().is_settled()
+        desk.server.keys() == 2 && desk.idle()
     });
     let state = desk.service.focused_state().unwrap().unwrap();
     assert!(!state.is_secure_field_stale());
@@ -1092,7 +1103,7 @@ fn a_key_eaten_in_the_test_is_still_eaten_when_the_host_refuses_reads() {
     desk.type_keys("ni");
     desk.wait_for_text(0, "ni");
     desk.wait_for("处理完按键", || {
-        desk.service.session.try_lock().unwrap().is_settled()
+        desk.idle()
     });
     assert!(desk.key_down_callback(SPACE, true));
     assert_eq!(desk.text(0), "NI");
@@ -1764,7 +1775,7 @@ fn enter_is_eaten_when_the_text_is_dropped_while_it_is_checked() {
         desk.key_event(ENTER, true, 0);
         desk.store().set_editing(Editing::Allowed);
         desk.wait_for("处理完输出", || {
-            desk.service.session.try_lock().unwrap().is_settled()
+            desk.idle()
         });
         // 拦下的 Enter 之后也不能补发
         assert!(!desk.text(0).contains('\n'));
@@ -1780,7 +1791,7 @@ fn a_letter_survives_giving_up_while_it_is_checked() {
         desk.type_keys("n");
         desk.wait_for_text(0, "n");
         desk.wait_for("处理完按键", || {
-            desk.service.session.try_lock().unwrap().is_settled()
+            desk.idle()
         });
         desk.server.set_hangs(true);
         desk.key_event(b'I'.into(), false, 0);
@@ -1818,7 +1829,7 @@ fn a_key_for_another_field_is_not_taken_by_the_previous_composition() {
     desk.type_keys("n");
     desk.wait_for_text(0, "n");
     desk.wait_for("处理完按键", || {
-        desk.service.session.try_lock().unwrap().is_settled()
+        desk.idle()
     });
     desk.server.set_hangs(true);
     desk.key_event(b'I'.into(), false, 0);
@@ -1920,7 +1931,7 @@ fn a_key_moving_the_focus_in_the_test_is_processed_once() {
         desk.type_keys("ni");
         desk.wait_for_text(0, "ni");
         desk.wait_for("处理完按键", || {
-            desk.service.session.try_lock().unwrap().is_settled()
+            desk.idle()
         });
         let keys = desk.server.keys();
         desk.store().on_next_selection({
