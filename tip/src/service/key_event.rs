@@ -251,17 +251,39 @@ impl TextService {
         super::tests::trace::WAITS.set(super::tests::trace::WAITS.get() + 1);
         let deadline = Instant::now() + limit;
         let inbox = self.lock(&self.session)?.inbox();
+        // 临时诊断（env WEASEL_TIP_DEBUG）：wait 是否超时、耗时多少。
+        let debug = std::env::var_os("WEASEL_TIP_DEBUG").is_some();
+        let started = Instant::now();
         // 超过等待期限后仍最后读取一次收件箱，避免错过恰好在超时瞬间到达的结果
         loop {
             inbox.wait_until(deadline);
             if let Some(verdict) = self.lock(&self.session)?.receive() {
+                if debug {
+                    eprintln!(
+                        "[tipdbg] {:?} wait ok {:?} limit={:?} elapsed={:?}",
+                        std::thread::current().name(),
+                        verdict,
+                        limit,
+                        started.elapsed()
+                    );
+                }
                 return Ok(verdict);
             }
             if Instant::now() >= deadline {
                 break;
             }
         }
-        Ok(self.lock(&self.session)?.stop_waiting())
+        let verdict = self.lock(&self.session)?.stop_waiting();
+        if debug {
+            eprintln!(
+                "[tipdbg] {:?} wait TIMEOUT limit={:?} elapsed={:?} -> {:?}",
+                std::thread::current().name(),
+                limit,
+                started.elapsed(),
+                verdict
+            );
+        }
+        Ok(verdict)
     }
 
     /// 处理由本服务通过 `SendInput` 注入后重新到达 TIP 的按键；
