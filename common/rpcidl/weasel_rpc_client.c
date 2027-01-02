@@ -117,6 +117,7 @@ int __stdcall weasel_rpc_open(unsigned long long binding, const unsigned short *
         return 0;
     }
     WRAP_RPC(WclQueryServerPid((handle_t)(UINT_PTR)binding, &pid));
+    fprintf(stderr, "[weasel-rpc] client WclQueryServerPid st=%d\n", (int)st);
     if (st != RPC_S_OK) {
         /* 传输失败：句柄可能已在服务端失效，尽力关闭两个句柄（都需显式 binding）。 */
         PWEASEL_CONN d = data, n = notify;
@@ -146,6 +147,7 @@ int __stdcall weasel_rpc_close(unsigned long long binding, unsigned long long co
 int __stdcall weasel_rpc_send(unsigned long long binding, unsigned long long conn_data, const unsigned char * data, unsigned long len) {
     RPC_STATUS st;
     WRAP_RPC(WclSend((handle_t)(UINT_PTR)binding, (PWEASEL_CONN)(UINT_PTR)conn_data, len, (unsigned char *)data));
+    if (st != RPC_S_OK) fprintf(stderr, "[weasel-rpc] client WclSend st=%d\n", (int)st);
     return (int)st;
 }
 
@@ -156,6 +158,7 @@ int __stdcall weasel_rpc_receive(unsigned long long binding, unsigned long long 
     RPC_STATUS st;
     *eof_out = 0;
     WRAP_RPC(WclReceive((handle_t)(UINT_PTR)binding, (PWEASEL_CONN)(UINT_PTR)conn_notify, data, inout_len, eof_out));
+    if (st != RPC_S_OK) fprintf(stderr, "[weasel-rpc] client WclReceive st=%d\n", (int)st);
     return (int)st;
 }
 

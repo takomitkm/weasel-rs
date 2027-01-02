@@ -347,6 +347,7 @@ void WsrClose(handle_t hBinding, PWEASEL_CONN_REF pConn) { (void)hBinding; handl
 
 void WsrSend(handle_t hBinding, PWEASEL_CONN pConn, unsigned long cb, unsigned char buf[]) {
     (void)hBinding;
+    fprintf(stderr, "[weasel-rpc] WsrSend enter cb=%lu\n", cb);
     WeaselHandle * h = (WeaselHandle *)pConn;
     WeaselServerConn * c = h ? h->conn : NULL;
     /* 边界越界交给 /robust 的 NDR；这里只做防御性判空。数据帧交给 Rust 服务端入站通道。 */
@@ -359,6 +360,7 @@ void WsrSend(handle_t hBinding, PWEASEL_CONN pConn, unsigned long cb, unsigned c
 void WsrReceive(handle_t hBinding, PWEASEL_CONN pConn, unsigned char buf[], unsigned long * pcb,
                              unsigned long * closed) {
     (void)hBinding;
+    fprintf(stderr, "[weasel-rpc] WsrReceive enter\n");
     WeaselHandle * h = (WeaselHandle *)pConn;
     WeaselServerConn * c = h ? h->conn : NULL;
     *closed = 0;
