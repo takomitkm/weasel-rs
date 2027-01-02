@@ -17,6 +17,7 @@ import json
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -68,6 +69,17 @@ def parse_output(text: str) -> tuple[dict[str, list[float]], dict[str, float], i
     return samples, totals, lagged
 
 
+def _drain_stream(stream, sink: list[str]) -> None:
+    """持续把子进程输出读进 sink —— 不排空的话 Windows 管道写满会把子进程阻塞。"""
+    if stream is None:
+        return
+    try:
+        for line in stream:
+            sink.append(line)
+    except (ValueError, OSError):
+        pass
+
+
 def run_pair(exe: str, transport: str, scenario: str, frames: int, size: int,
              run_id: int, client_timeout: float = CLIENT_TIMEOUT_S) -> dict:
     """一次测量：起服务端、跑客户端、回收双方输出。"""
@@ -92,6 +104,12 @@ def run_pair(exe: str, transport: str, scenario: str, frames: int, size: int,
     server = subprocess.Popen(
         server_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", creationflags=CREATION)
+    # 必须边跑边排空服务端输出：Windows 管道缓冲区很小，服务端若往 stderr 写得比缓冲多
+    # 就会阻塞在写上（曾实测把 RPC 工作线程卡死、客户端 Receive 等不到返回）。
+    server_lines: list[str] = []
+    drain = threading.Thread(
+        target=_drain_stream, args=(server.stdout, server_lines), daemon=True)
+    drain.start()
     result: dict = {"transport": transport, "scenario": scenario,
                     "frames": frames, "size": size, "error": None,
                     "samples": {}, "totals": {}, "lagged": 0}
@@ -123,10 +141,12 @@ def run_pair(exe: str, transport: str, scenario: str, frames: int, size: int,
         result["error"] = f"client timeout: {exc} | client stderr: {client_tail}"
     finally:
         server.kill()
+        drain.join(timeout=10)
         try:
-            server_out = server.communicate(timeout=10)[0]
+            server.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            server_out = ""
+            pass
+        server_out = "".join(server_lines)
     if scenario == "push":
         _, totals, _ = parse_output(server_out or "")
         if "pushsend" in totals:
