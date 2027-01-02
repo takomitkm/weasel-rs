@@ -30,6 +30,21 @@
 #include <stdio.h> /* fprintf(stderr) 诊断 */
 #include <stdlib.h>
 #include "weasel_rpc.h"
+#include "weasel_rpc_trace.h"
+
+/* QPC 读数与频率（基准/追踪用）：QueryPerformanceCounter 是系统级单调计数，
+ * 同一台机器上跨进程、跨线程可比。 */
+unsigned long long __stdcall weasel_rpc_qpc(void) {
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    return (unsigned long long)q.QuadPart;
+}
+
+unsigned long long __stdcall weasel_rpc_qpc_freq(void) {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return (unsigned long long)f.QuadPart;
+}
 
 /* MIDL 存根把 RPC 错误（NDR 边界校验、传输失败等）以 SEH 异常 0x80010105 抛出；
  * 部分 SDK 头把它定义为 EXCEPTION_RPC 宏，部分没有，因此用字面量并注释出处。
@@ -156,9 +171,11 @@ int __stdcall weasel_rpc_close(unsigned long long binding, unsigned long long co
     return (int)st;
 }
 
-/* 客户端 -> 服务端一帧（走数据向句柄）。 */
+/* 客户端 -> 服务端一帧（走数据向句柄）。
+ * 追踪 T0：Client 调用 WclSend 前（env WEASEL_RPC_TRACE 时打印 QPC）。 */
 int __stdcall weasel_rpc_send(unsigned long long binding, unsigned long long conn_data, const unsigned char * data, unsigned long len) {
     RPC_STATUS st;
+    weasel_trace_mark("T0");
     WRAP_RPC(WclSend((handle_t)(UINT_PTR)binding, (PWEASEL_CONN)(UINT_PTR)conn_data, len, (unsigned char *)data));
     if (st != RPC_S_OK) fprintf(stderr, "[weasel-rpc] client WclSend st=%d\n", (int)st);
     return (int)st;

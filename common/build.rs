@@ -142,6 +142,7 @@ fn build_rpc_idl() {
         "weasel_rpc_client.c",
         "weasel_rpc_server.c",
         "weasel_rpc_conn.h",
+        "weasel_rpc_trace.h",
     ] {
         println!("cargo:rerun-if-changed={}", idl_dir.join(changed).display());
     }

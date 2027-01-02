@@ -47,6 +47,17 @@ SCENARIOS: list[tuple[str, int, int]] = [
     ("connect", 200, 4),
 ]
 
+# 隔离基准（仅 ncalrpc 变体实现，用于拆解 465 µs 的构成；np 侧没有对应 mode）。
+# - noop_rpc      : 裸 WclPing 循环（RPC Runtime + Stub + 本地传输的基础成本）
+# - raw_wclsend   : 裸 WclSend 循环，不经 tokio 客户端（RPC + 服务端 manager/入站）
+# - rtt:16        : 完整产品路径（tokio 客户端 + 应答往返），作对照
+ISOLATION_SCENARIOS: list[tuple[str, int, int]] = [
+    ("noop_rpc", 2000, 0),
+    ("raw_wclsend", 1000, 64),
+    ("raw_wclsend", 500, 4096),
+    ("rtt", 400, 16),
+]
+
 CLIENT_TIMEOUT_S = 300.0
 SERVER_TIMEOUT_S = 60.0
 
@@ -97,6 +108,12 @@ def run_pair(exe: str, transport: str, scenario: str, frames: int, size: int,
     elif scenario == "bulk":
         server_args = [exe, "server", endpoint]
         client_args = [exe, "bulk", endpoint, str(frames), str(size)]
+    elif scenario == "noop_rpc":
+        server_args = [exe, "noopserver", endpoint]
+        client_args = [exe, "noop", endpoint, str(frames)]
+    elif scenario == "raw_wclsend":
+        server_args = [exe, "server", endpoint]
+        client_args = [exe, "rawsend", endpoint, str(frames), str(size)]
     else:  # connect
         server_args = [exe, "server", endpoint]
         client_args = [exe, "connect", endpoint, str(frames)]
@@ -157,6 +174,15 @@ def run_pair(exe: str, transport: str, scenario: str, frames: int, size: int,
         deny = [ln for ln in server_out.splitlines() if "weasel-rpc" in ln]
         tail = (deny[-12:] or server_out.strip().splitlines()[-12:])
         result["error"] += " | server: " + " ;; ".join(t.strip() for t in tail)
+    # 连接复用校验：ncalrpc 服务端每次成功 Open 会打一行 "on_open queued"（ncalrpc.rs）。
+    # rtt/bulk/push/raw_wclsend 一条样本只应建立 1 条连接（connect 场景本身就在测连建）。
+    if transport == "rpc" and scenario in ("rtt", "bulk", "push", "raw_wclsend"):
+        connections = server_out.count("on_open queued")
+        result["connections"] = connections
+        if connections != 1:
+            result["error"] = (
+                (result["error"] or "")
+                + f" expected exactly 1 connection (reuse), got {connections}")
     return result
 
 
@@ -175,6 +201,8 @@ def main() -> int:
     parser.add_argument("--only", default="",
                         help="逗号分隔的场景过滤：rtt / rtt:16 / bulk / push:65536 / connect")
     parser.add_argument("--transports", default="np,rpc")
+    parser.add_argument("--suite", choices=["ab", "isolation"], default="ab",
+                        help="ab=完整 A/B 场景；isolation=仅 rpc 的隔离基准（noop/raw_wclsend/rtt）")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -190,7 +218,8 @@ def main() -> int:
                 return True
         return False
 
-    scenarios = [s for s in SCENARIOS if selected(s[0], s[2])]
+    base_scenarios = ISOLATION_SCENARIOS if args.suite == "isolation" else SCENARIOS
+    scenarios = [s for s in base_scenarios if selected(s[0], s[2])]
 
     exes = {"np": str(args.np_exe), "rpc": str(args.rpc_exe)}
     runs: list[dict] = []
@@ -216,11 +245,16 @@ def main() -> int:
     (args.out / "results.json").write_text(
         json.dumps(runs, indent=1), encoding="utf-8")
 
-    # 汇总（丢热身轮、丢报错样本）
+    # 汇总（丢热身轮、丢报错样本）。比值的统一口径是「耗时比 = ncalrpc 耗时 / np 耗时」：
+    # 延迟行用中位数 µs，吞吐行用总耗时 µs；<1 表示 ncalrpc 更快。吞吐行同时展示速率
+    # （f/s、MB/s，越高越快），速率比与耗时比互为倒数，表头写明以免误读。
     good = [r for r in runs if not r["warmup"] and not r["error"]]
     lines: list[str] = ["# Named Pipe vs ncalrpc（GHA windows-2022，交替插测）", ""]
-    lines.append("| 场景 | 帧大小 | 指标 | np | ncalrpc | rpc/np |")
+    lines.append("| 场景 | 帧大小 | 指标 | np | ncalrpc | 耗时比 rpc/np |")
     lines.append("|---|---|---|---|---|---|")
+    latency_scenarios = ("rtt", "connect", "noop_rpc", "raw_wclsend")
+    metric_names = {"rtt": "往返时延", "connect": "连接往返", "noop_rpc": "noop 往返",
+                    "raw_wclsend": "WclSend 单程"}
     for scenario, frames, size in scenarios:
         row: dict[str, str] = {}
         for transport in ("np", "rpc"):
@@ -229,7 +263,7 @@ def main() -> int:
             if not sel:
                 row[transport] = "n/a"
                 continue
-            if scenario in ("rtt", "connect"):
+            if scenario in latency_scenarios:
                 pooled: list[float] = []
                 for r in sel:
                     pooled += r["samples"].get(scenario, [])
@@ -248,10 +282,19 @@ def main() -> int:
         ratio = "n/a"
         if row.get("np_v") and row.get("rpc_v"):
             ratio = f"{row['rpc_v'] / row['np_v']:.2f}"
-        metric = "往返时延" if scenario in ("rtt", "connect") else "吞吐"
-        label = "4 B" if scenario == "connect" else f"{size} B"
+        metric = metric_names.get(scenario, "吞吐")
+        if scenario == "connect":
+            label = "4 B"
+        elif size == 0:
+            label = "—"
+        else:
+            label = f"{size} B"
         lines.append(f"| {scenario} ({metric}) | {label} | | "
                      f"{row['np']} | {row['rpc']} | {ratio} |")
+    lines.append("")
+    lines.append("> 耗时比 rpc/np = ncalrpc 耗时 ÷ np 耗时（同口径：延迟行为中位 µs，"
+                 "吞吐行为总耗时 µs；**<1 表示 ncalrpc 更快**，>1 表示 np 更快）。"
+                 "吞吐行展示的速率（f/s、MB/s）越高越快，其速率比与耗时比互为倒数。")
     errors = [r for r in runs if r["error"]]
     if errors:
         lines.append("")

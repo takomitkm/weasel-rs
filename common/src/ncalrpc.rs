@@ -100,7 +100,27 @@ mod ffi {
             eof_out: *mut c_ulong,
         ) -> c_int;
         pub fn weasel_rpc_ping(binding: c_ulonglong) -> c_int;
+        /// QPC 读数 / 频率（基准计时与追踪用；同机跨进程可比较）。
+        pub fn weasel_rpc_qpc() -> c_ulonglong;
+        pub fn weasel_rpc_qpc_freq() -> c_ulonglong;
     }
+}
+
+/// 基准追踪标记：env `WEASEL_RPC_TRACE` 非空且非 "0" 时把 `TRACE <tag> <qpc>` 打到 stderr。
+/// 与 C 侧 `weasel_trace_mark` 同格式；bench/trace_rtt.py 把两端输出按 QPC 排序拼时间线。
+/// 未启用时只做一次缓存的 env 检查（`OnceLock<bool>`）。
+pub(crate) fn trace_mark(tag: &str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| {
+        std::env::var("WEASEL_RPC_TRACE")
+            .map(|value| !value.is_empty() && value != "0")
+            .unwrap_or(false)
+    }) {
+        return;
+    }
+    // SAFETY: 无参数纯查询。
+    let qpc = unsafe { ffi::weasel_rpc_qpc() };
+    eprintln!("TRACE {tag} {qpc}");
 }
 
 /// 服务端连接表：`server_conn`（context handle 指针）-> 入站字节发送端。
@@ -223,7 +243,9 @@ pub extern "C" fn weasel_rpc_on_client_bytes(server_conn: u64, data: *const u8, 
         return; // 连接已被移除；丢弃（对端已视为断开）
     };
     match sender.try_send(bytes.to_vec()) {
-        Ok(()) => {}
+        Ok(()) => {
+            trace_mark("T2"); /* Server 已把任务（入站帧）放入 tokio channel */
+        }
         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
             // 入站窗口溢出：诚实客户端受 ipc-core 的 WINDOW 限流，正常不会到这里。
             // 溢出意味着对端违约。旧 Named Pipe 在此处有写背压；RPC 回调线程不能长期阻塞
@@ -644,8 +666,12 @@ fn reader_thread(binding: u64, conn_notify: u64, tx: tokio::sync::mpsc::Sender<V
         // 队列里的数据又置 closed=1（对端写完响应后立刻断开，如 Shutdown 应答）。若因 eof
         // 先丢掉数据，客户端会得到 Disconnected 而不是那条已发出的响应（CI 实测）。
         let n = len as usize;
-        if n > 0 && tx.blocking_send(buf[..n].to_vec()).is_err() {
-            break; // 接收端已释放
+        if n > 0 {
+            trace_mark("T7"); /* Client RPC 返回（WclReceive 带数据返回；空切片不计） */
+            if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                break; // 接收端已释放
+            }
+            trace_mark("T8"); /* Client blocking_send 完成 */
         }
         if eof != 0 {
             break;
@@ -760,5 +786,93 @@ impl Drop for RpcStream {
             unsafe { ffi::weasel_rpc_close(h.binding, h.conn_notify) };
             unsafe { ffi::weasel_rpc_free_binding(h.binding) };
         }
+    }
+}
+
+/// 基准专用（**仅 bench 二进制使用**）：绕开 tokio 客户端栈，直接调用 FFI，
+/// 把「RPC Runtime + stub + 本机传输」与「Rust/tokio 调度层」的成本分开量。
+/// 生产路径一律不走这里。
+#[doc(hidden)]
+pub mod bench_raw {
+    use super::{ffi, to_io, to_utf16};
+    use std::io;
+
+    /// 仅建立绑定（`RpcBindingFromStringBindingW` + 认证信息），不发任何调用。
+    pub fn bind(endpoint: &str) -> io::Result<u64> {
+        let mut binding = 0u64;
+        let ep = to_utf16(endpoint);
+        // SAFETY: ep 在调用期间有效。
+        let status = unsafe { ffi::weasel_rpc_bind(ep.as_ptr(), &mut binding) };
+        if status != 0 {
+            return Err(to_io(status));
+        }
+        Ok(binding)
+    }
+
+    /// 同步 `WclPing`（无载荷、无 context handle 的 no-op RPC）：返回 RPC 状态（0 成功）。
+    pub fn ping(binding: u64) -> i32 {
+        // SAFETY: binding 由 bench 持有且未释放。
+        unsafe { ffi::weasel_rpc_ping(binding) }
+    }
+
+    /// 同步 `WclOpen`：返回 (conn_data, conn_notify) 两个 context handle 的整数值。
+    pub fn open(binding: u64, endpoint: &str) -> io::Result<(u64, u64)> {
+        let ep = to_utf16(endpoint);
+        let mut conn_data = 0u64;
+        let mut conn_notify = 0u64;
+        let mut server_pid = 0u32;
+        let mut open_status = 0u32;
+        // SAFETY: binding 有效；ep 在调用期间有效。
+        let status = unsafe {
+            ffi::weasel_rpc_open(
+                binding,
+                ep.as_ptr(),
+                &mut conn_data,
+                &mut conn_notify,
+                &mut server_pid,
+                &mut open_status,
+            )
+        };
+        if status != 0 {
+            return Err(to_io(status));
+        }
+        if open_status != 0 {
+            return Err(to_io(open_status as i32));
+        }
+        Ok((conn_data, conn_notify))
+    }
+
+    /// 同步 `WclSend`（一帧，走 conn_data 句柄）：返回 RPC 状态（0 成功）。
+    pub fn send(binding: u64, conn_data: u64, bytes: &[u8]) -> i32 {
+        // SAFETY: binding/conn_data 由 bench 持有；bytes 在调用期间有效。
+        unsafe { ffi::weasel_rpc_send(binding, conn_data, bytes.as_ptr(), bytes.len() as u32) }
+    }
+
+    /// 关闭一个 context handle。
+    pub fn close(binding: u64, conn: u64) -> i32 {
+        // SAFETY: binding 有效；conn 为未关闭的句柄值。
+        unsafe { ffi::weasel_rpc_close(binding, conn) }
+    }
+
+    /// 释放绑定句柄。
+    pub fn free_binding(binding: u64) {
+        // SAFETY: 所有句柄已关闭后释放。
+        unsafe { ffi::weasel_rpc_free_binding(binding) };
+    }
+
+    /// QPC 读数与频率（同机跨进程可比较）。
+    pub fn qpc() -> u64 {
+        // SAFETY: 无参数纯查询。
+        unsafe { ffi::weasel_rpc_qpc() }
+    }
+
+    pub fn qpc_freq() -> u64 {
+        // SAFETY: 无参数纯查询。
+        unsafe { ffi::weasel_rpc_qpc_freq() }
+    }
+
+    /// 写一条基准追踪标记（env `WEASEL_RPC_TRACE` 未启用时不输出）。
+    pub fn trace_mark(tag: &str) {
+        super::trace_mark(tag);
     }
 }

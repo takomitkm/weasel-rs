@@ -46,6 +46,7 @@
 #include <string.h>
 #include "weasel_rpc_srv.h"
 #include "weasel_rpc_conn.h"
+#include "weasel_rpc_trace.h"
 
 /* ---- 回调进 Rust 服务端（实现于 common/src/ncalrpc.rs）-------------------
  * 返回 1 = 允许并已按 id 登记 (入站通道, accept 队列)；0 = 拒绝（endpoint 未监听 / SID 不在白名单）。
@@ -372,6 +373,7 @@ void WsrClose(handle_t hBinding, PWEASEL_CONN_REF pConn) { (void)hBinding; handl
 
 void WsrSend(handle_t hBinding, PWEASEL_CONN pConn, unsigned long cb, unsigned char buf[]) {
     (void)hBinding;
+    weasel_trace_mark("T1"); /* Server 进入 WsrSend */
     WeaselHandle * h = (WeaselHandle *)pConn;
     WeaselServerConn * c = h ? h->conn : NULL;
     /* 边界越界交给 /robust 的 NDR；这里只做防御性判空。数据帧交给 Rust 服务端入站通道。 */
@@ -404,6 +406,7 @@ void WsrReceive(handle_t hBinding, PWEASEL_CONN pConn, unsigned char buf[], unsi
     LeaveCriticalSection(&c->lock);
     *pcb = n;
     *closed = is_closed;
+    if (n > 0) weasel_trace_mark("T6"); /* Server RPC 返回（带数据；空切片超时不计） */
 }
 
 void WsrQueryServerPid(handle_t hBinding, unsigned long * pid) {
@@ -418,6 +421,7 @@ void WsrPing(handle_t hBinding) { (void)hBinding; }
 /* 服务端 -> 客户端一帧：排入该连接出站队列并唤醒 WsrReceive。
  * 返回 0 = 成功；非 0 = 连接已失效/关闭（Rust 侧据此断开，不 panic）。 */
 int __stdcall weasel_rpc_push(unsigned long long id, const unsigned char * data, unsigned long len) {
+    weasel_trace_mark("T4"); /* WsrPush 开始 */
     WeaselServerConn * c = table_lookup(id);
     if (!c || len == 0 || len > WEASEL_RPC_MAX_FRAME) return 1;
     EnterCriticalSection(&c->lock);
@@ -434,6 +438,7 @@ int __stdcall weasel_rpc_push(unsigned long long id, const unsigned char * data,
         c->count += len;
     }
     WakeConditionVariable(&c->ready);
+    weasel_trace_mark("T5"); /* WakeConditionVariable 已发出 */
     int is_closed = c->closed;
     LeaveCriticalSection(&c->lock);
     return is_closed;

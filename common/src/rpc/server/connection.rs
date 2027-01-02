@@ -102,9 +102,13 @@ async fn run_reader(
             };
             loop {
                 let result = match read_frame(&mut reader).await {
-                    Ok(Some(bytes)) => codec::decode(&bytes)
-                        .and_then(codec::unpack)
-                        .and_then(|message| validate_business(local_role, peer_role, message)),
+                    Ok(Some(bytes)) => {
+                        // 基准追踪 T3：服务端 tokio 读任务已唤醒并拿到这一帧。
+                        crate::ncalrpc::trace_mark("T3");
+                        codec::decode(&bytes)
+                            .and_then(codec::unpack)
+                            .and_then(|message| validate_business(local_role, peer_role, message))
+                    }
                     Ok(None) => break,
                     Err(error) => Err(error),
                 };

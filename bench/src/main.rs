@@ -13,9 +13,18 @@
 //!   transport-bench pushclient <endpoint> <frames> <size>
 //!   transport-bench connect    <endpoint> <cycles>
 //!
+//! 隔离基准（仅 ncalrpc 分支有；绕开产品栈，见 `weasel_common::ncalrpc::bench_raw`）：
+//!   transport-bench noopserver <endpoint>                  只注册端点，应 WclPing
+//!   transport-bench noop       <endpoint> <iterations>     裸 WclPing 循环（RPC+stub+ALPC 基础成本）
+//!   transport-bench rawsend    <endpoint> <frames> <size>  裸 WclSend 循环（不经 tokio 客户端）
+//!   transport-bench qpcfreq                                打印 QPC 频率
+//!
+//! 环境变量 WEASEL_RPC_TRACE=1 时，weasel-common 各层与 ping_once 会往 stderr 打
+//! `TRACE <tag> <qpc>`（T0..T8、B0/B1），由 bench/trace_rtt.py 汇总时间线。
+//!
 //! 输出行协议（供 bench/run_bench.py 解析）：
 //!   S <scenario> <size> <idx> <micros>        单样本
-//!   SUMMARY <scenario> <count> <size> <...>   汇总（rtt/connect 给中位数与 p90，
+//!   SUMMARY <scenario> <count> <size> <...>   汇总（rtt/connect/noop_rpc/raw_wclsend 给中位数与 p90，
 //!                                             bulk/pushsend/pushrecv 给总耗时 µs）
 //!   LAGGED <n>                                pushclient 丢弃帧计数（非零则该样本作废）
 
@@ -51,6 +60,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "bulk" => bulk(&endpoint, num(2)?, num(3)?).await?,
         "pushclient" => pushclient(&endpoint, num(2)?, num(3)?).await?,
         "connect" => connect(&endpoint, num(2)?).await?,
+        "noopserver" => noopserver(&endpoint).await?,
+        "noop" => noop(&endpoint, num(2)?)?,
+        "rawsend" => rawsend(&endpoint, num(2)?, num(3)?)?,
+        "qpcfreq" => println!("{}", weasel_common::ncalrpc::bench_raw::qpc_freq()),
         other => {
             eprintln!("ERR unknown mode {other}");
             std::process::exit(2)
@@ -85,10 +98,13 @@ async fn connect_retry(endpoint: &str) -> Result<RpcClient, RpcError> {
 }
 
 async fn ping_once(client: &RpcClient, text: &str) -> Result<u64, RpcError> {
+    use weasel_common::ncalrpc::bench_raw::trace_mark;
     let start = Instant::now();
+    trace_mark("B0");
     let reply = client
         .request(Payload::Ping(Ping { text: text.into() }))
         .await?;
+    trace_mark("B1");
     let micros = start.elapsed().as_micros() as u64;
     match reply.payload {
         Some(Payload::Pong(Pong { text: echoed })) if echoed.len() == text.len() => Ok(micros),
@@ -351,5 +367,92 @@ async fn connect(endpoint: &str, cycles: usize) -> Result<(), Box<dyn std::error
     if retries > 0 {
         println!("CONNECT_RETRIES {retries}");
     }
+    Ok(())
+}
+
+/// 隔离基准 1 的服务端：只注册端点（WclPing 是 no-op RPC，不需要 Open/context handle）。
+async fn noopserver(endpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = weasel_common::ncalrpc::PipeListener::new(endpoint.to_string(), true);
+    listener.bind()?;
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+/// 隔离基准 1（Ncalrpc No-op RPC）：裸 `WclPing` 循环，测 RPC Runtime + Stub + 本地传输的
+/// 基础成本。客户端不经 tokio/产品栈，服务端只需注册接口。
+fn noop(endpoint: &str, iterations: usize) -> Result<(), Box<dyn std::error::Error>> {
+    use weasel_common::ncalrpc::bench_raw as raw;
+    let binding = raw::bind(endpoint)?;
+    let freq = raw::qpc_freq() as f64;
+    for _ in 0..16 {
+        let status = raw::ping(binding);
+        if status != 0 {
+            eprintln!("ERR noop ping st={status}");
+            std::process::exit(3);
+        }
+    }
+    let mut samples = Vec::with_capacity(iterations);
+    for index in 0..iterations {
+        let t0 = raw::qpc();
+        let status = raw::ping(binding);
+        let t1 = raw::qpc();
+        if status != 0 {
+            eprintln!("ERR noop ping st={status} at {index}");
+            std::process::exit(3);
+        }
+        let micros = ((t1 - t0) as f64 * 1e6 / freq) as u64;
+        println!("S noop_rpc 0 {index} {micros}");
+        samples.push(micros);
+    }
+    let (median, p90) = percentiles(&mut samples);
+    println!("SUMMARY noop_rpc {iterations} 0 {median} {p90}");
+    raw::free_binding(binding);
+    Ok(())
+}
+
+/// 隔离基准 2（Ncalrpc 实际 WclSend，但不经过 Tokio）：客户端裸 FFI 直发带载荷的帧，
+/// 服务端是产品 `server`（manager → 入站 channel → tokio task 照常跑）。测「RPC 调用 +
+/// 服务端 manager/入站」与产品全链路（tokio 客户端 + 应答往返）之间的差距。
+fn rawsend(endpoint: &str, frames: usize, size: usize) -> Result<(), Box<dyn std::error::Error>> {
+    use weasel_common::ncalrpc::bench_raw as raw;
+    let text = blob(size);
+    let envelope = Envelope {
+        request_id: 0,
+        payload: Some(log_event(&text)),
+    };
+    let frame = weasel_common::data_frame::encode(&envelope)?;
+    let binding = raw::bind(endpoint)?;
+    // 服务端 endpoint 可能还没注册好（进程刚起）：短暂重试 open。
+    let (conn_data, conn_notify) = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match raw::open(binding, endpoint) {
+                Ok(handles) => break handles,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    };
+    let freq = raw::qpc_freq() as f64;
+    let mut samples = Vec::with_capacity(frames);
+    for index in 0..frames {
+        let t0 = raw::qpc();
+        let status = raw::send(binding, conn_data, &frame);
+        let t1 = raw::qpc();
+        if status != 0 {
+            eprintln!("ERR rawsend st={status} at {index}");
+            std::process::exit(3);
+        }
+        let micros = ((t1 - t0) as f64 * 1e6 / freq) as u64;
+        println!("S raw_wclsend {size} {index} {micros}");
+        samples.push(micros);
+    }
+    let (median, p90) = percentiles(&mut samples);
+    println!("SUMMARY raw_wclsend {frames} {size} {median} {p90}");
+    raw::close(binding, conn_data);
+    raw::close(binding, conn_notify);
+    raw::free_binding(binding);
     Ok(())
 }

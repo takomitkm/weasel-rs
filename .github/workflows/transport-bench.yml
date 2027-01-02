@@ -41,13 +41,31 @@ jobs:
           python bench/run_bench.py --np-exe ../np-target/release/weasel-transport-bench.exe --rpc-exe target/release/weasel-transport-bench.exe --rounds 5 --out bench-results
           if ($LASTEXITCODE -ne 0) { throw 'bench run failed.' }
 
+      - name: Run isolation benchmarks (rpc only -- noop_rpc / raw_wclsend / rtt)
+        run: |
+          python bench/run_bench.py --np-exe target/release/weasel-transport-bench.exe --rpc-exe target/release/weasel-transport-bench.exe --transports rpc --suite isolation --rounds 3 --out bench-isolation
+          if ($LASTEXITCODE -ne 0) { throw 'isolation bench failed.' }
+
+      - name: Run QPC trace (T0..T8 on the full rtt path)
+        run: |
+          python bench/trace_rtt.py --exe target/release/weasel-transport-bench.exe --iterations 6 --size 16 --out bench-trace
+          if ($LASTEXITCODE -ne 0) { throw 'QPC trace failed.' }
+
       - name: Publish summary
-        run: Get-Content bench-results/summary.md -Encoding utf8 | Add-Content $env:GITHUB_STEP_SUMMARY -Encoding utf8
+        run: |
+          Get-Content bench-results/summary.md -Encoding utf8 | Add-Content $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          "" | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-Content bench-isolation/summary.md -Encoding utf8 | Add-Content $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          "" | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-Content bench-trace/trace.md -Encoding utf8 | Add-Content $env:GITHUB_STEP_SUMMARY -Encoding utf8
 
       - name: Upload results
         uses: actions/upload-artifact@v4
         with:
           name: transport-bench-results
-          path: bench-results
+          path: |
+            bench-results
+            bench-isolation
+            bench-trace
           if-no-files-found: error
           compression-level: 0
