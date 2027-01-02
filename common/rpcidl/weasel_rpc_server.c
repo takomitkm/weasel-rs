@@ -185,10 +185,14 @@ static int call_identity(handle_t hBinding, unsigned long * pid, unsigned short 
         DWORD needed = 0;
         (void)GetTokenInformation(token, TokenUser, NULL, 0, &needed);
         if (needed && sid_out && cap) {
-            SID * sid = (SID *)malloc(needed);
-            if (sid && GetTokenInformation(token, TokenUser, sid, needed, &needed)) {
+            TOKEN_USER * user = (TOKEN_USER *)malloc(needed);
+            if (user && GetTokenInformation(token, TokenUser, user, needed, &needed)) {
                 LPWSTR text = NULL;
-                if (ConvertSidToStringSidW(sid, &text)) {
+                /* GetTokenInformation(TokenUser) 填的是 TOKEN_USER：首字段 User.Sid 是
+                 * 指向 SID 的**指针**（不是内联 SID）。直接把缓冲区当 PSID 传会让
+                 * ConvertSidToStringSidW 以 ERROR_INVALID_SID(1337) 失败——CI 实证：
+                 * 此前 WsrOpen 恒被拒（ACCESS_DENIED），accept 永不触发。 */
+                if (ConvertSidToStringSidW(user->User.Sid, &text)) {
                     if (wcslen(text) < cap) {
                         wcscpy_s((WCHAR *)sid_out, cap, text);
                         ok = 1;
@@ -205,7 +209,7 @@ static int call_identity(handle_t hBinding, unsigned long * pid, unsigned short 
                 fprintf(stderr, "[weasel-rpc] call_identity: TokenUser query failed err=%lu\n",
                         GetLastError());
             }
-            free(sid);
+            free(user);
         } else {
             fprintf(stderr, "[weasel-rpc] call_identity: needed=%lu sid_out=%p cap=%lu\n",
                     (unsigned long)needed, (void *)sid_out, cap);
