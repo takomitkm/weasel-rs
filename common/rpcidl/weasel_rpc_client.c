@@ -95,8 +95,8 @@ int __stdcall weasel_rpc_bind(const unsigned short * endpoint, unsigned long lon
         st = (RPC_STATUS)GetExceptionCode();
     }
     RpcStringFreeW(&string_binding);
-    fprintf(stderr, "[weasel-rpc] client bind st=%d\n", (int)st);
     if (st != RPC_S_OK) {
+        fprintf(stderr, "[weasel-rpc] client bind st=%d\n", (int)st);
         if (binding) RpcBindingFree(&binding);
         return (int)st;
     }
@@ -121,7 +121,8 @@ int __stdcall weasel_rpc_open(unsigned long long binding, const unsigned short *
     unsigned long open_status = 0, pid = 0;
     WRAP_RPC(WclOpen((handle_t)(UINT_PTR)binding, (wchar_t (*)[256])endpoint,
                                &data, &notify, &open_status));
-    fprintf(stderr, "[weasel-rpc] client WclOpen st=%d open_status=%lu\n", (int)st, open_status);
+    if (st != RPC_S_OK || open_status != 0)
+        fprintf(stderr, "[weasel-rpc] client WclOpen st=%d open_status=%lu\n", (int)st, open_status);
     if (st != RPC_S_OK) return (int)st;
     if (open_status != 0) {
         /* 授权被拒：服务端不会登记连接，客户端不持有效句柄，无需 Close。 */
@@ -129,8 +130,8 @@ int __stdcall weasel_rpc_open(unsigned long long binding, const unsigned short *
         return 0;
     }
     WRAP_RPC(WclQueryServerPid((handle_t)(UINT_PTR)binding, &pid));
-    fprintf(stderr, "[weasel-rpc] client WclQueryServerPid st=%d\n", (int)st);
     if (st != RPC_S_OK) {
+        fprintf(stderr, "[weasel-rpc] client WclQueryServerPid st=%d\n", (int)st);
         /* 传输失败：句柄可能已在服务端失效，尽力关闭两个句柄（都需显式 binding）。 */
         PWEASEL_CONN d = data, n = notify;
         WclClose((handle_t)(UINT_PTR)binding, &d);

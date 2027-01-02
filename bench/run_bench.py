@@ -17,6 +17,7 @@ import json
 import statistics
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 # Windows 控制台默认 cp1252，print 中文（summary 表格）会 UnicodeEncodeError。
@@ -68,7 +69,7 @@ def parse_output(text: str) -> tuple[dict[str, list[float]], dict[str, float], i
 
 
 def run_pair(exe: str, transport: str, scenario: str, frames: int, size: int,
-             run_id: int) -> dict:
+             run_id: int, client_timeout: float = CLIENT_TIMEOUT_S) -> dict:
     """一次测量：起服务端、跑客户端、回收双方输出。"""
     if transport == "rpc":
         endpoint = f"wb{run_id}"
@@ -92,12 +93,13 @@ def run_pair(exe: str, transport: str, scenario: str, frames: int, size: int,
         server_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", creationflags=CREATION)
     result: dict = {"transport": transport, "scenario": scenario,
-                    "frames": frames, "size": size, "error": None}
+                    "frames": frames, "size": size, "error": None,
+                    "samples": {}, "totals": {}, "lagged": 0}
     try:
         client = subprocess.run(
             client_args, capture_output=True, text=True,
             encoding="utf-8", errors="replace",
-            timeout=CLIENT_TIMEOUT_S, creationflags=CREATION)
+            timeout=client_timeout, creationflags=CREATION)
         samples, totals, lagged = parse_output(client.stdout)
         result["samples"] = samples
         result["totals"] = totals
@@ -109,7 +111,16 @@ def run_pair(exe: str, transport: str, scenario: str, frames: int, size: int,
         if scenario == "push" and lagged > 0:
             result["error"] = (result["error"] or "") + f" LAGGED={lagged}"
     except subprocess.TimeoutExpired as exc:
-        result["error"] = f"client timeout: {exc}"
+        out = exc.stdout or ""
+        err = exc.stderr or ""
+        if isinstance(out, (bytes, bytearray)):
+            out = out.decode("utf-8", errors="replace")
+        if isinstance(err, (bytes, bytearray)):
+            err = err.decode("utf-8", errors="replace")
+        result["client_stdout_tail"] = out[-600:]
+        result["client_stderr_tail"] = err[-1200:]
+        client_tail = " ;; ".join(err.strip().splitlines()[-8:])
+        result["error"] = f"client timeout: {exc} | client stderr: {client_tail}"
     finally:
         server.kill()
         try:
@@ -124,7 +135,7 @@ def run_pair(exe: str, transport: str, scenario: str, frames: int, size: int,
     # 否则一个笼统的 rc=5 无法区分是 call_identity 失败还是 SID 白名单拒绝。
     if result["error"] and server_out:
         deny = [ln for ln in server_out.splitlines() if "weasel-rpc" in ln]
-        tail = (deny[-4:] or server_out.strip().splitlines()[-4:])
+        tail = (deny[-12:] or server_out.strip().splitlines()[-12:])
         result["error"] += " | server: " + " ;; ".join(t.strip() for t in tail)
     return result
 
@@ -139,25 +150,47 @@ def main() -> int:
     parser.add_argument("--rpc-exe", required=True, type=Path)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--out", type=Path, default=Path("bench-results"))
+    # 诊断用：缩短单样本客户端超时（默认 300s）、只跑部分场景/传输，便于快速定位卡点。
+    parser.add_argument("--client-timeout", type=float, default=CLIENT_TIMEOUT_S)
+    parser.add_argument("--only", default="",
+                        help="逗号分隔的场景过滤：rtt / rtt:16 / bulk / push:65536 / connect")
+    parser.add_argument("--transports", default="np,rpc")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
+
+    allowed_transports = [t.strip() for t in args.transports.split(",") if t.strip()]
+    only = [item.strip() for item in args.only.split(",") if item.strip()]
+
+    def selected(scenario: str, size: int) -> bool:
+        if not only:
+            return True
+        for item in only:
+            name, _, value = item.partition(":")
+            if name == scenario and (not value or int(value) == size):
+                return True
+        return False
+
+    scenarios = [s for s in SCENARIOS if selected(s[0], s[2])]
 
     exes = {"np": str(args.np_exe), "rpc": str(args.rpc_exe)}
     runs: list[dict] = []
     run_id = 0
     for round_index in range(args.rounds):
         order = ["np", "rpc"] if round_index % 2 == 0 else ["rpc", "np"]
-        for scenario, frames, size in SCENARIOS:
+        order = [t for t in order if t in allowed_transports]
+        for scenario, frames, size in scenarios:
             for transport in order:
                 run_id += 1
+                t0 = time.monotonic()
                 record = run_pair(exes[transport], transport, scenario,
-                                  frames, size, run_id)
+                                  frames, size, run_id, args.client_timeout)
+                elapsed = time.monotonic() - t0
                 record["round"] = round_index
                 record["warmup"] = round_index == 0
                 runs.append(record)
                 status = record["error"] or "ok"
                 print(f"round {round_index} {transport:3} "
-                      f"{scenario}-{size}x{frames}: {status}",
+                      f"{scenario}-{size}x{frames}: {status} ({elapsed:.1f}s)",
                       flush=True)
 
     (args.out / "results.json").write_text(
@@ -168,7 +201,7 @@ def main() -> int:
     lines: list[str] = ["# Named Pipe vs ncalrpc（GHA windows-2022，交替插测）", ""]
     lines.append("| 场景 | 帧大小 | 指标 | np | ncalrpc | rpc/np |")
     lines.append("|---|---|---|---|---|---|")
-    for scenario, frames, size in SCENARIOS:
+    for scenario, frames, size in scenarios:
         row: dict[str, str] = {}
         for transport in ("np", "rpc"):
             sel = [r for r in good if r["transport"] == transport

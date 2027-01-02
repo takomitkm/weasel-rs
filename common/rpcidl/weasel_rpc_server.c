@@ -281,7 +281,6 @@ void WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
     *status = 0;
     *pConnData = NULL;
     *pConnNotify = NULL;
-    fprintf(stderr, "[weasel-rpc] WsrOpen enter\n");
 
     WeaselServerConn * c = (WeaselServerConn *)calloc(1, sizeof(*c));
     if (!c) { *status = ERROR_NOT_ENOUGH_MEMORY; return; }
@@ -320,10 +319,9 @@ void WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
         return;
     }
 
-    /* per-endpoint SID 白名单由 Rust 判定；拒绝则注销并释放，不抛异常。 */
-    int allowed = weasel_rpc_on_open(endpoint, id, pid, c->client_sid);
-    fprintf(stderr, "[weasel-rpc] WsrOpen: on_open=%d id=%llu pid=%lu\n", allowed, id, pid);
-    if (!allowed) {
+    /* per-endpoint SID 白名单由 Rust 判定；拒绝则注销并释放，不抛异常。
+     * 拒绝的具体原因由 Rust 侧 deny(on_open) 日志给出（无监听器 / SID 不在白名单）。 */
+    if (!weasel_rpc_on_open(endpoint, id, pid, c->client_sid)) {
         conn_destroy(c);
         *status = (unsigned long)RPC_S_ACCESS_DENIED;
         return;
@@ -342,7 +340,6 @@ void WsrOpen(handle_t hBinding, wchar_t (*endpoint)[256],
     hn->conn = c;
     *pConnData = (PWEASEL_CONN)hd;
     *pConnNotify = (PWEASEL_CONN)hn;
-    fprintf(stderr, "[weasel-rpc] WsrOpen: ok data=%p notify=%p\n", (void *)hd, (void *)hn);
 }
 
 /* 句柄关闭的统一收尾：递减引用；归零时通知 Rust 释放入站并销毁 conn。 */
@@ -375,7 +372,6 @@ void WsrClose(handle_t hBinding, PWEASEL_CONN_REF pConn) { (void)hBinding; handl
 
 void WsrSend(handle_t hBinding, PWEASEL_CONN pConn, unsigned long cb, unsigned char buf[]) {
     (void)hBinding;
-    fprintf(stderr, "[weasel-rpc] WsrSend enter cb=%lu\n", cb);
     WeaselHandle * h = (WeaselHandle *)pConn;
     WeaselServerConn * c = h ? h->conn : NULL;
     /* 边界越界交给 /robust 的 NDR；这里只做防御性判空。数据帧交给 Rust 服务端入站通道。 */
@@ -388,7 +384,6 @@ void WsrSend(handle_t hBinding, PWEASEL_CONN pConn, unsigned long cb, unsigned c
 void WsrReceive(handle_t hBinding, PWEASEL_CONN pConn, unsigned char buf[], unsigned long * pcb,
                              unsigned long * closed) {
     (void)hBinding;
-    fprintf(stderr, "[weasel-rpc] WsrReceive enter\n");
     WeaselHandle * h = (WeaselHandle *)pConn;
     WeaselServerConn * c = h ? h->conn : NULL;
     *closed = 0;
