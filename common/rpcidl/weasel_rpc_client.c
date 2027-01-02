@@ -27,6 +27,7 @@
 #include <rpc.h>
 #include <rpcndr.h>
 #include <rpcdce.h>
+#include <stdio.h> /* fprintf(stderr) 诊断 */
 #include <stdlib.h>
 #include "weasel_rpc.h"
 
