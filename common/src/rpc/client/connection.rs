@@ -149,6 +149,10 @@ async fn run_reader(
                     Err(_) => break,
                 };
                 dispatch_incoming(envelope, &pending, &incoming);
+                // 与 transport/ncalrpc 分支保持同一语义（公平让出）：大 chunk 连续解码时
+                // read_frame 可全从内部缓冲立即完成、不自然挂起，订阅者任务会被饿死 ->
+                // broadcast(容量 64) 溢出丢帧。两边都每帧 yield 一次，A/B 口径一致。
+                tokio::task::yield_now().await;
             }
         } => {}
     }
