@@ -34,4 +34,5 @@ cc = "1"
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["macros", "time"] }
+# rt-multi-thread 仅测试用：两线程探针需要能在阻塞 join 时仍驱动 accept/read 任务。
+tokio = { version = "1", features = ["macros", "time", "rt-multi-thread"] }

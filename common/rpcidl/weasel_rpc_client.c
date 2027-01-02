@@ -40,10 +40,22 @@
  * 两个 TU 链入同一静态库，客户端存根引用的分配器符号因此也解析，且不重复定义。 */
 
 /* 捕获 MIDL 存根的 SEH 异常（NDR 校验 RPC_X_* / 传输失败）转成整数 RPC_STATUS。
- * 服务端 manager 的授权/EOF 走 [out] 参数，不经此路径。 */
+ * 服务端 manager 的授权/EOF 走 [out] 参数，不经此路径。
+ *
+ * 关键：NDR/MIDL 失败是用 `RpcRaiseException(status)` 抛的，**异常码就是那个 RPC 状态
+ * 本身**（小整数；例 0x6EF=1775 RPC_X_SS_IN_NULL_CONTEXT、0x6BA=1722
+ * RPC_S_SERVER_UNAVAILABLE），另有 0x80010105 一族。2027-01-02 CI 实证：只匹配
+ * EXCEPTION_RPC 会让其它 RPC 状态异常**逃逸**，未处理异常使整个进程以该状态码终止
+ * （表现为测试进程 exit code 1775/1722），既拿不到调用级状态也把失败原因误判为
+ * "binding 线程不安全"。真 SEH 码高 3 位必为 0x4/0x8/0xC，故 ≤0xFFFF 的判据不会
+ * 误接访问违例等真实异常。
+ * 文档：https://learn.microsoft.com/en-us/windows/win32/rpc/rpc-and-ole-dce-1999-constants */
+#define IS_RPC_EXCEPTION(code)                                                   \
+    ((code) == EXCEPTION_RPC || ((code) >= 0x00000000L && (code) <= 0x0000FFFFL))
+
 #define WRAP_RPC(expr) do {                                                       \
     __try { (expr); st = RPC_S_OK; }                                              \
-    __except (GetExceptionCode() == EXCEPTION_RPC ? EXCEPTION_EXECUTE_HANDLER     \
+    __except (IS_RPC_EXCEPTION(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER     \
               : EXCEPTION_CONTINUE_SEARCH) {                                      \
         st = (RPC_STATUS)GetExceptionCode();                                      \
     }                                                                             \
@@ -79,7 +91,7 @@ int __stdcall weasel_rpc_bind(const unsigned short * endpoint, unsigned long lon
                 binding, (RPC_WSTR)L"", RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
                 RPC_C_AUTHN_WINNT, NULL, RPC_C_AUTHZ_NONE, &qos);
         }
-    } __except (GetExceptionCode() == EXCEPTION_RPC ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+    } __except (IS_RPC_EXCEPTION(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         st = (RPC_STATUS)GetExceptionCode();
     }
     RpcStringFreeW(&string_binding);
