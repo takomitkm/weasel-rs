@@ -420,7 +420,7 @@ fn rawsend(endpoint: &str, frames: usize, size: usize) -> Result<(), Box<dyn std
         request_id: 0,
         payload: Some(log_event(&text)),
     };
-    let frame = weasel_common::data_frame::encode(&envelope)?;
+    let frame = weasel_common::rpc::encode_envelope_frame(&envelope)?;
     let binding = raw::bind(endpoint)?;
     // 服务端 endpoint 可能还没注册好（进程刚起）：短暂重试 open。
     let (conn_data, conn_notify) = {

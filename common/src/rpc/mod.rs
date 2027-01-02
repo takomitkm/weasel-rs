@@ -149,3 +149,10 @@ where
 {
     Ok(crate::data_frame::write(writer, &codec::pack(envelope)?).await?)
 }
+
+/// 将信封编码为线上数据帧字节（长度前缀 + RpcFrame，与 [`write_frame`] 同一编码路径）。
+///
+/// 供 bench 的裸 `WclSend` 隔离路径直接取待发字节；生产收发仍走 `write_frame`。
+pub fn encode_envelope_frame(envelope: &crate::message::Envelope) -> Result<Vec<u8>, RpcError> {
+    Ok(crate::data_frame::encode(&codec::pack(envelope)?)?)
+}
