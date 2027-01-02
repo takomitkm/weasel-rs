@@ -43,6 +43,8 @@ Write-Output "CL_DIR=$clDir"
 Write-Output '===== midl /? 帮助中的 /env 段 ====='
 $help = & $midl '/?' 2>&1 | Out-String
 $lines = $help -split "`r?`n"
+# 全文落产物：修文档时要拿"工具自述"逐页对照整个 MIDL 参考集，不只 /env。
+foreach ($line in $lines) { Write-Output ("HELPALL|" + $line) }
 for ($i = 0; $i -lt $lines.Count; $i++) {
     if ($lines[$i] -match '/env') {
         $lines[$i..([Math]::Min($i + 1, $lines.Count - 1))] | ForEach-Object { Write-Output "HELP|$_" }
@@ -57,7 +59,11 @@ Write-Output '===== 逐 /env token 实跑 ====='
 foreach ($token in $tokens) {
     $outDir = Join-Path $env:RUNNER_TEMP "midl-probe-$token"
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-    $output = & $midl '/nologo', '/target', 'NT62', '/notlb', '/env', $token, '/out', $outDir, $idl 2>&1
+    # 注意：`& $midl 'a','b'` 形式的行内逗号数组在本机/runner 的 PowerShell 上会把
+    # 整串当字面量传给原生程序（参数里连引号和逗号都带上，变量不展开）。必须用
+    # 显式数组 + splat（或裸词），二者已在本机用 argsecho 实测确认。
+    $midlArgs = @('/nologo', '/target', 'NT62', '/notlb', '/env', $token, '/out', $outDir, $idl)
+    $output = & $midl @midlArgs 2>&1
     $code = $LASTEXITCODE
     $stub = Join-Path $outDir 'probe_c.c'
     if ($code -eq 0 -and (Test-Path -LiteralPath $stub)) {
