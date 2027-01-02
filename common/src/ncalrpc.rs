@@ -91,32 +91,15 @@ mod ffi {
             data: *const c_uchar,
             len: c_ulong,
         ) -> c_int;
-        // 异步 Receive（[async] WclReceive）：begin 发起，event 取事件句柄，
-        // wait 完成并回收 [out]，cancel 取消并释放。buf/inout_len/eof_out 需在
-        // begin..wait 期间由调用方持有。
-        pub fn weasel_rpc_receive_begin(
+        // 同步 Receive（阻塞在服务端 ≤ WEASEL_RPC_POLL_MS 切片）；由连接线程调用。
+        pub fn weasel_rpc_receive(
             binding: c_ulonglong,
             conn_notify: c_ulonglong,
             data: *mut c_uchar,
             inout_len: *mut c_ulong,
             eof_out: *mut c_ulong,
-            state_out: *mut c_ulonglong,
         ) -> c_int;
-        pub fn weasel_rpc_receive_event(state: c_ulonglong) -> c_ulonglong;
-        pub fn weasel_rpc_receive_wait(state: c_ulonglong) -> c_int;
-        pub fn weasel_rpc_receive_cancel(state: c_ulonglong);
         pub fn weasel_rpc_ping(binding: c_ulonglong) -> c_int;
-        // 事件/等待（连接线程双等待留在 C，Rust 不引 windows crate）。
-        pub fn weasel_rpc_event_new(manual_reset: c_int) -> c_ulonglong;
-        pub fn weasel_rpc_event_set(handle: c_ulonglong);
-        pub fn weasel_rpc_event_reset(handle: c_ulonglong);
-        pub fn weasel_rpc_event_close(handle: c_ulonglong);
-        pub fn weasel_rpc_wait(
-            handles: *const c_ulonglong,
-            count: c_int,
-            wait_all: c_int,
-            ms: c_ulong,
-        ) -> c_int;
     }
 }
 
@@ -395,11 +378,10 @@ impl Drop for PipeListener {
 /// 已建立的 ncalrpc 字节流，实现 AsyncRead + AsyncWrite，供 data_frame 使用。
 ///
 /// 同一类型承载两端角色：
-/// - 客户端：一个专属连接线程独占 `binding`/`conn_data`/`conn_notify`。RPC binding 句柄非
-///   线程安全、且 context handle 只在其 Open 的 binding 上有效，因此 Send/Receive 必须在
-///   同一线程发起。Receive 用 C 侧 `[async]` 异步发起（见 weasel_rpc.acf），使该线程能在
-///   Receive 挂起期间继续同步 Send —— 单 binding 全双工，绕开两条硬约束。
-///   tokio 侧仍是原有模型：`poll_write` 把帧交给连接线程 + 置事件，`poll_read` 从 mpsc 取。
+/// - 客户端：一个专属连接线程独占 `binding`/`conn_data`/`conn_notify`（binding 非线程安全、
+///   context handle 只在其 Open 的 binding 上有效，故 Send/Receive 必须同线程）。
+///   线程循环：排空写命令（同步 Send）→ 同步 Receive（服务端 ≤ 切片）→ 把收到的字节交给
+///   tokio 侧。**最简方案**：Receive 会阻塞至多一个切片，写要等这次 Receive 返回才能发出。
 /// - 服务端：`conn_id` 是可验证令牌（非裸指针），写走本地 push，读从 C 回调灌入的入站通道取。
 pub struct RpcStream {
     is_server: bool,
@@ -418,13 +400,11 @@ enum ConnCmd {
     Close,
 }
 
-/// 客户端连接线程句柄：命令通道 + 两个 C 事件（写就绪 / 关闭）。
-/// 关闭时 Drop 置 cancel 事件、join 线程；线程负责关闭两个句柄并释放绑定。
+/// 客户端连接线程句柄：命令通道；Drop 发 Close 并 join 线程。
+/// 线程负责关闭两个句柄并释放绑定。
 struct ConnHandle {
     thread: Option<std::thread::JoinHandle<()>>,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<ConnCmd>,
-    write_evt: u64,
-    cancel_evt: u64,
 }
 
 impl RpcStream {
@@ -461,41 +441,14 @@ impl RpcStream {
             unsafe { ffi::weasel_rpc_free_binding(binding) };
             return Err(to_io(open_status as i32));
         }
-        // 客户端全双工：单一连接线程独占 binding/conn_data/conn_notify（RPC binding 非线程
-        // 安全，context handle 只认其 Open 的 binding）。Receive 用 C 侧 [async] 异步发起，
-        // 该线程在 Receive 挂起期间继续同步 Send —— 单 binding 双向。
+        // 客户端：单一连接线程独占 binding/conn_data/conn_notify（binding 非线程安全、context
+        // handle 只认其 Open 的 binding）。最简方案：同步 Send + 同步 Receive（服务端短切片）。
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<ConnCmd>();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        // SAFETY: 事件创建；write 事件 auto-reset，cancel 事件 manual-reset。
-        let write_evt = unsafe { ffi::weasel_rpc_event_new(0) };
-        let cancel_evt = unsafe { ffi::weasel_rpc_event_new(1) };
-        if write_evt == 0 || cancel_evt == 0 {
-            unsafe { ffi::weasel_rpc_close(binding, conn_data) };
-            unsafe { ffi::weasel_rpc_close(binding, conn_notify) };
-            unsafe { ffi::weasel_rpc_free_binding(binding) };
-            if write_evt != 0 {
-                unsafe { ffi::weasel_rpc_event_close(write_evt) };
-            }
-            if cancel_evt != 0 {
-                unsafe { ffi::weasel_rpc_event_close(cancel_evt) };
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "failed to create ncalrpc events",
-            ));
-        }
         let spawn = std::thread::Builder::new()
             .name("weasel-ncalrpc-conn".into())
             .spawn(move || {
-                connection_thread(
-                    binding,
-                    conn_data,
-                    conn_notify,
-                    cmd_rx,
-                    tx,
-                    write_evt,
-                    cancel_evt,
-                );
+                connection_thread(binding, conn_data, conn_notify, cmd_rx, tx);
             });
         match spawn {
             Ok(handle) => Ok(Self {
@@ -504,20 +457,16 @@ impl RpcStream {
                 conn: Some(ConnHandle {
                     thread: Some(handle),
                     cmd_tx,
-                    write_evt,
-                    cancel_evt,
                 }),
                 server_pid,
                 rx: Some(rx),
                 pending: Vec::new(),
             }),
             Err(error) => {
-                // 线程起不来：主线程负责关闭句柄、释放绑定并关闭事件。
+                // 线程起不来：主线程负责关闭句柄、释放绑定。
                 unsafe { ffi::weasel_rpc_close(binding, conn_data) };
                 unsafe { ffi::weasel_rpc_close(binding, conn_notify) };
                 unsafe { ffi::weasel_rpc_free_binding(binding) };
-                unsafe { ffi::weasel_rpc_event_close(write_evt) };
-                unsafe { ffi::weasel_rpc_event_close(cancel_evt) };
                 Err(io::Error::new(
                     error.kind(),
                     "failed to spawn ncalrpc connection thread",
@@ -600,31 +549,24 @@ impl RpcStream {
     }
 }
 
-/// 客户端连接线程：独占 binding/conn_data/conn_notify，全双工由 C 侧异步 Receive 实现。
+/// 客户端连接线程：独占 binding/conn_data/conn_notify（binding 非线程安全、context handle
+/// 只在其 Open 的 binding 上有效 → Send/Receive 必须同线程）。
 ///
-/// 循环：先排空写命令（同步 Send），再保证有一个挂起的异步 Receive，然后
-/// `WaitForMultipleObjects{Receive 完成事件, 写就绪事件, 关闭事件}`。这样 Send 永不被
-/// Receive 阻塞（MS async 示例即演示异步 pending 时同步调用），且全程单线程单 binding，
-/// 满足 binding 非线程安全 + context handle 只认原 binding 两条约束。退出时取消挂起的
-/// Receive、关闭两个句柄、释放绑定。
+/// **最简方案（先拿数字）**：循环里先排空写命令（同步 Send），再做一次同步 Receive
+/// （服务端最长阻塞 `WEASEL_RPC_POLL_MS` 切片）。Receive 阻塞期间到达的写要等这次 Receive
+/// 返回才能发 —— 这是轮询方案的固有延迟。等确认 ncalrpc 有收益再考虑异步。
 fn connection_thread(
     binding: u64,
     conn_data: u64,
     conn_notify: u64,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ConnCmd>,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    write_evt: u64,
-    cancel_evt: u64,
 ) {
     const MAX_FRAME: usize = 1024 * 1024; // 与 weasel_rpc.idl 的 WEASEL_RPC_MAX_FRAME 一致
     let mut buf = vec![0u8; MAX_FRAME];
-    // 挂起的异步 Receive：state 句柄 + 其 [out] 目标（须在 begin..wait 间保持有效）。
-    let mut state: u64 = 0;
-    let mut len: u32 = 0;
-    let mut eof: u32 = 0;
     loop {
-        // 1) 排空写命令（优先，保证 Send 低延迟）。
-        let mut send_failed = false;
+        // 1) 排空写命令（同步 Send）。
+        let mut close = false;
         loop {
             match cmd_rx.try_recv() {
                 Ok(ConnCmd::Write(bytes)) => {
@@ -633,73 +575,36 @@ fn connection_thread(
                         ffi::weasel_rpc_send(binding, conn_data, bytes.as_ptr(), bytes.len() as u32)
                     };
                     if s != 0 {
-                        send_failed = true;
+                        close = true;
                         break;
                     }
                 }
                 Ok(ConnCmd::Close) => {
-                    send_failed = true;
+                    close = true;
                     break;
                 }
                 Err(_) => break,
             }
         }
-        // 排空后再清写事件：其间新到的 SetEvent 会在下面等待里再次唤醒本线程。
-        // SAFETY: write_evt 为本连接创建的事件句柄。
-        unsafe { ffi::weasel_rpc_event_reset(write_evt) };
-        if send_failed {
+        if close {
             break;
         }
-        // 2) 保证有一个挂起的异步 Receive。
-        if state == 0 {
-            len = MAX_FRAME as u32;
-            eof = 0;
-            let mut st: u64 = 0;
-            // SAFETY: buf/len/eof 在本线程存活到 wait；state 交出后由 wait/cancel 回收。
-            let rc = unsafe {
-                ffi::weasel_rpc_receive_begin(
-                    binding,
-                    conn_notify,
-                    buf.as_mut_ptr(),
-                    &mut len,
-                    &mut eof,
-                    &mut st,
-                )
-            };
-            if rc != 0 {
-                break; // 无法发起 → 视作 EOF/错误
-            }
-            state = st;
+        // 2) 同步 Receive：最长阻塞一个服务端切片；无数据时 len==0，继续下一轮。
+        let mut len = MAX_FRAME as u32;
+        let mut eof = 0u32;
+        // SAFETY: 单线程独占 binding/conn_notify；buf 在调用期间有效。
+        let st = unsafe {
+            ffi::weasel_rpc_receive(binding, conn_notify, buf.as_mut_ptr(), &mut len, &mut eof)
+        };
+        if st != 0 || eof != 0 {
+            break;
         }
-        // 3) 三事件等待：Receive 完成 / 有写要发 / 关闭。
-        let recv_evt = unsafe { ffi::weasel_rpc_receive_event(state) };
-        let handles: [u64; 3] = [recv_evt, write_evt, cancel_evt];
-        // SAFETY: handles 为三个有效事件句柄；INFINITE 等待。
-        let idx = unsafe { ffi::weasel_rpc_wait(handles.as_ptr(), 3, 0, u32::MAX) };
-        if idx == 1 {
-            continue; // 写就绪：回到顶部排空
-        } else if idx == 2 {
-            break; // 关闭请求
-        } else if idx == 0 {
-            // Receive 完成，回收 [out]。
-            // SAFETY: state 为挂起中、本线程持有的异步状态。
-            let rs = unsafe { ffi::weasel_rpc_receive_wait(state) };
-            state = 0;
-            if rs != 0 || eof != 0 {
-                break; // 传输失败 / 连接结束
-            }
-            let n = len as usize;
-            if n > 0 && tx.blocking_send(buf[..n].to_vec()).is_err() {
-                break; // 接收端已释放
-            }
-        } else {
-            break; // 超时不应发生（INFINITE），或等待出错
+        let n = len as usize;
+        if n > 0 && tx.blocking_send(buf[..n].to_vec()).is_err() {
+            break; // 接收端已释放
         }
     }
-    // 收尾：取消挂起的 Receive，关闭两个句柄，释放绑定；drop(tx) 让读侧得到 EOF。
-    if state != 0 {
-        unsafe { ffi::weasel_rpc_receive_cancel(state) };
-    }
+    // 收尾：关闭两个句柄、释放绑定；drop(tx) 让读侧得到 EOF。
     unsafe { ffi::weasel_rpc_close(binding, conn_data) };
     unsafe { ffi::weasel_rpc_close(binding, conn_notify) };
     unsafe { ffi::weasel_rpc_free_binding(binding) };
@@ -746,7 +651,7 @@ impl AsyncWrite for RpcStream {
             unsafe { ffi::weasel_rpc_push(self.conn_id, buf.as_ptr(), buf.len() as u32) }
         } else {
             // 客户端写：不在 tokio 线程直接调 WclSend（binding 由连接线程独占）——把帧交给
-            // 连接线程并置写事件，由该线程在其异步 Receive 挂起期间同步发出。
+            // 连接线程，由它在下一次循环排空时同步发出。
             match self.conn.as_ref() {
                 Some(h) => {
                     if h.cmd_tx.send(ConnCmd::Write(buf.to_vec())).is_err() {
@@ -755,8 +660,6 @@ impl AsyncWrite for RpcStream {
                             "ncalrpc connection closed",
                         )));
                     }
-                    // SAFETY: write_evt 为本连接创建的事件句柄。
-                    unsafe { ffi::weasel_rpc_event_set(h.write_evt) };
                     0
                 }
                 None => {
@@ -799,16 +702,11 @@ impl Drop for RpcStream {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&self.conn_id);
         } else if let Some(mut h) = self.conn.take() {
-            // 客户端：置关闭事件唤醒连接线程，join 之；线程负责关闭句柄/释放绑定。
-            // 之后关闭两个事件句柄。
-            // SAFETY: cancel_evt 为本连接创建的事件句柄。
-            unsafe { ffi::weasel_rpc_event_set(h.cancel_evt) };
+            // 客户端：命令连接线程退出（Close），join 之；线程负责关闭句柄/释放绑定。
+            let _ = h.cmd_tx.send(ConnCmd::Close);
             if let Some(thread) = h.thread.take() {
                 let _ = thread.join();
             }
-            // SAFETY: 事件句柄在本线程 join 后不再被任何线程使用。
-            unsafe { ffi::weasel_rpc_event_close(h.write_evt) };
-            unsafe { ffi::weasel_rpc_event_close(h.cancel_evt) };
         }
     }
 }

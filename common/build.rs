@@ -138,7 +138,6 @@ fn build_rpc_idl() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
     for changed in [
         "weasel_rpc.idl",
-        "weasel_rpc.acf",
         "weasel_rpc_srv.idl",
         "weasel_rpc_client.c",
         "weasel_rpc_server.c",
@@ -195,21 +194,14 @@ fn build_rpc_idl() {
     let stub_dir = out.join(stub_env);
     let _ = std::fs::create_dir_all(&stub_dir);
     for idl in ["weasel_rpc.idl", "weasel_rpc_srv.idl"] {
-        let mut cmd = Command::new(&midl);
-        cmd.args([
-            "/nologo", "/target", "NT62", "/notlb", "/env", stub_env, "/out",
-        ])
-        .arg(&stub_dir);
-        // 仅客户端 IDL 带 ACF：[async] WclReceive 只对客户端存根生效，
-        // 服务端（weasel_rpc_srv.idl）保持同步 manager，线格式不变仍可互通。
-        if idl == "weasel_rpc.idl" {
-            cmd.args([
-                "/acf",
-                idl_dir.join("weasel_rpc.acf").to_str().expect("utf-8 acf"),
-            ]);
-        }
-        cmd.arg(idl_dir.join(idl));
-        let status = cmd.status().expect("failed to launch midl.exe");
+        let status = Command::new(&midl)
+            .args([
+                "/nologo", "/target", "NT62", "/notlb", "/env", stub_env, "/out",
+            ])
+            .arg(&stub_dir)
+            .arg(idl_dir.join(idl))
+            .status()
+            .expect("failed to launch midl.exe");
         assert!(status.success(), "midl.exe failed for {idl}: {status}");
     }
     // 客户端存根来自 weasel_rpc.idl；服务端存根来自 weasel_rpc_srv.idl（同 uuid/version，
