@@ -1,0 +1,107 @@
+name: MIDL async minimal probe
+
+# 最小复现，非 workspace 矩阵。目的：取得 MIDL 版本 + 原始 stderr，验证
+# [async] ACF 语法与 /acf 是否真加载，再测真实 WclReceive 签名兼容性。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate midl + record version
+        id: ver
+        shell: pwsh
+        run: |
+          $midl = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\midl.exe' |
+                  Sort-Object FullName | Select-Object -Last 1
+          if (-not $midl) { Write-Error 'midl.exe not found'; exit 1 }
+          "MIDL_PATH=$($midl.FullName)" | Tee-Object -FilePath probe-ver.txt
+          $vi = $midl.VersionInfo
+          "MIDL_FILEVERSION=$($vi.FileVersion)  PRODUCTVERSION=$($vi.ProductVersion)" | Tee-Object -FilePath probe-ver.txt -Append
+          "midl 1 (banner):" | Tee-Object -FilePath probe-ver.txt -Append
+          & $midl.FullName /? 2>&1 | Select-Object -First 2 | Tee-Object -FilePath probe-ver.txt -Append
+
+      - name: Put cl.exe on PATH (midl preprocessor)
+        shell: pwsh
+        run: |
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1
+          $cl = Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC\*\bin\HostX64\x64\cl.exe') |
+                Sort-Object FullName | Select-Object -Last 1
+          if (-not $cl) { Write-Error 'cl.exe not found'; exit 1 }
+          $env:PATH = "$($cl.DirectoryName);$env:PATH"
+          "CL_DIR=$($cl.DirectoryName)" | Out-File -FilePath probe-cl.txt
+
+      - name: Case A - MS minimal [async] WITH /acf
+        shell: pwsh
+        run: |
+          $midl = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\midl.exe' |
+                  Sort-Object FullName | Select-Object -Last 1
+          $vs = & 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe' -latest -products * -property installationPath | Select-Object -First 1
+          $env:PATH = "$((Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC\*\bin\HostX64\x64\cl.exe') | Sort-Object FullName | Select-Object -Last 1).DirectoryName);$env:PATH"
+          New-Item -ItemType Directory -Force -Path out_a | Out-Null
+          Push-Location midl_probe
+          $cmd = "$($midl.FullName) /nologo /target NT62 /notlb /env amd64 /out ../out_a /acf ../midl_probe/async_probe.acf ../midl_probe/async_probe.idl"
+          "CMD: $cmd" | Tee-Object -FilePath ../out_a.log
+          & $midl.FullName /nologo /target NT62 /notlb /env amd64 /out ../out_a /acf async_probe.acf async_probe.idl *>> ../out_a.log
+          "EXIT=$LASTEXITCODE" | Tee-Object -FilePath ../out_a.log -Append
+          Pop-Location
+          "--- generated async stub signature (grep RPC_ASYNC_STATE / AsyncFunc) ---" | Tee-Object -FilePath ../out_a.log -Append
+          Select-String -Path out_a/async_probe_c.c -Pattern 'AsyncFunc|RPC_ASYNC_STATE' | ForEach-Object { $_.Line.Trim() } | Tee-Object -FilePath ../out_a.log -Append
+
+      - name: Case B - control WITHOUT /acf (proves ACF loading)
+        shell: pwsh
+        run: |
+          $midl = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\midl.exe' |
+                  Sort-Object FullName | Select-Object -Last 1
+          $vs = & 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe' -latest -products * -property installationPath | Select-Object -First 1
+          $env:PATH = "$((Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC\*\bin\HostX64\x64\cl.exe') | Sort-Object FullName | Select-Object -Last 1).DirectoryName);$env:PATH"
+          New-Item -ItemType Directory -Force -Path out_b | Out-Null
+          Push-Location midl_probe
+          & $midl.FullName /nologo /target NT62 /notlb /env amd64 /out ../out_b async_probe.idl *>> ../out_b.log
+          "EXIT=$LASTEXITCODE" | Tee-Object -FilePath ../out_b.log -Append
+          Pop-Location
+          "--- no-ACF stub: expect NO RPC_ASYNC_STATE on AsyncFunc ---" | Tee-Object -FilePath ../out_b.log -Append
+          Select-String -Path out_b/async_probe_c.c -Pattern 'AsyncFunc|RPC_ASYNC_STATE' | ForEach-Object { $_.Line.Trim() } | Tee-Object -FilePath ../out_b.log -Append
+
+      - name: Case C - real WclReceive signature WITH /acf
+        shell: pwsh
+        run: |
+          $midl = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\midl.exe' |
+                  Sort-Object FullName | Select-Object -Last 1
+          $vs = & 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe' -latest -products * -property installationPath | Select-Object -First 1
+          $env:PATH = "$((Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC\*\bin\HostX64\x64\cl.exe') | Sort-Object FullName | Select-Object -Last 1).DirectoryName);$env:PATH"
+          New-Item -ItemType Directory -Force -Path out_c | Out-Null
+          Push-Location midl_probe
+          & $midl.FullName /nologo /target NT62 /notlb /env amd64 /out ../out_c /acf wclreceive_probe.acf wclreceive_probe.idl *>> ../out_c.log
+          "EXIT=$LASTEXITCODE" | Tee-Object -FilePath ../out_c.log -Append
+          Pop-Location
+          "--- generated stub signature (grep WclReceive / RPC_ASYNC_STATE) ---" | Tee-Object -FilePath ../out_c.log -Append
+          if (Test-Path out_c/wclreceive_probe_c.c) { Select-String -Path out_c/wclreceive_probe_c.c -Pattern 'WclReceive|RPC_ASYNC_STATE' | ForEach-Object { $_.Line.Trim() } | Tee-Object -FilePath ../out_c.log -Append } else { 'NO wclreceive_probe_c.c generated' | Tee-Object -FilePath ../out_c.log -Append }
+
+      - name: Show raw logs + upload artifact
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($f in 'probe-ver.txt','out_a.log','out_b.log','out_c.log') {
+            Write-Host "==================== $f ===================="
+            if (Test-Path $f) { Get-Content $f } else { Write-Host "(missing)" }
+          }
+      - name: Upload raw probe output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: midl-async-probe
+          path: |
+            probe-ver.txt
+            out_a.log
+            out_b.log
+            out_c.log
+          if-no-files-found: warn

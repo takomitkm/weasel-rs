@@ -1,0 +1,5 @@
+// wclreceive_probe.acf —— 对真实签名的 WclReceive 加 [async]（空括号），不写 uuid/version。
+interface WeaselRpc
+{
+    [async] WclReceive();
+}

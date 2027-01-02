@@ -1,0 +1,23 @@
+// wclreceive_probe.idl —— 复刻真实 weasel_rpc.idl 的 WclReceive 完整签名
+// （[in] handle_t 已是首参；context handle 为其后参数；[out,size_is,length_is]），
+// 仅额外通过 ACF 对 WclReceive 加 [async]，验证 async 与 context_handle/out/size_is 的兼容性。
+// 参数定义与真实文件逐字一致，不增删 handle_t。
+[
+    uuid(c6c8cfcd-6314-42dc-8384-5f3ad3b7e0f2),
+    version(1.0),
+]
+interface WeaselRpc
+{
+    const unsigned long WEASEL_RPC_MAX_FRAME = 1048576;
+
+    typedef [context_handle] void * PWEASEL_CONN;
+    typedef [ref] PWEASEL_CONN * PWEASEL_CONN_REF;
+
+    void WclReceive(
+        [in] handle_t hBinding,
+        [in] PWEASEL_CONN pConnNotify,
+        [out, size_is(WEASEL_RPC_MAX_FRAME), length_is(*pcb)] unsigned char buf[],
+        [in, out] unsigned long * pcb,
+        [out] unsigned long * closed
+        );
+}

@@ -1,0 +1,5 @@
+// async_probe.acf —— 逐字照 MS 示例：ACF 内**不写** uuid/version，仅空括号 [async]。
+interface AsyncRPC
+{
+    [async] AsyncFunc();
+}
