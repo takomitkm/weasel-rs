@@ -120,12 +120,16 @@ static SERVERS: OnceLock<Mutex<HashMap<u64, ServerEntry>>> = OnceLock::new();
 /// 对应钩子：RPC 运行时总是先建连接实例再调 WsrOpen，接收端只能事后拒绝，
 /// 无法「暂停 accept」。这里 accept 通道保持无界（不丢首帧），暂不实现限流。
 struct Acceptor {
+    /// 注册它的监听器实例 id：只有成功 bind 的监听器才登记；Drop 也据此判断表项是否是自己
+    /// （同名竞争监听器 bind 失败后 Drop 不能把别人的表项删掉）。
+    owner: u64,
     tx: tokio::sync::mpsc::UnboundedSender<(u64, tokio::sync::mpsc::Receiver<Vec<u8>>)>,
     allowed_sids: Vec<String>,
 }
 
 type AcceptorMap = Mutex<HashMap<String, Acceptor>>;
 static ACCEPTORS: OnceLock<AcceptorMap> = OnceLock::new();
+static NEXT_ACCEPTOR_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn servers() -> &'static Mutex<HashMap<u64, ServerEntry>> {
     SERVERS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -274,6 +278,12 @@ pub fn endpoint_name(component: &str) -> io::Result<String> {
 pub struct PipeListener {
     endpoint: String,
     registered: std::sync::atomic::AtomicBool,
+    /// 本监听器在 ACCEPTORS 表中的所有权标识（Drop 时只删除属于自己的表项）。
+    acceptor_id: u64,
+    /// accept 队列的发送端：`bind()` 成功注册端点后才连同白名单一起登记进 ACCEPTORS。
+    /// 不在 `new()` 里登记——同名竞争监听器若未 bind 成功，不应覆盖/污染既有监听器的表项。
+    accept_tx: tokio::sync::mpsc::UnboundedSender<(u64, tokio::sync::mpsc::Receiver<Vec<u8>>)>,
+    allowed_sids: Vec<String>,
     rx: std::sync::Arc<
         tokio::sync::Mutex<
             Option<
@@ -296,19 +306,12 @@ impl PipeListener {
             sids.push("S-1-15-2-1".into()); // ALL_APPLICATION_PACKAGES
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        acceptors()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(
-                endpoint.clone(),
-                Acceptor {
-                    tx,
-                    allowed_sids: sids,
-                },
-            );
         Self {
             endpoint,
             registered: std::sync::atomic::AtomicBool::new(false),
+            acceptor_id: NEXT_ACCEPTOR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            accept_tx: tx,
+            allowed_sids: sids,
             rx: std::sync::Arc::new(tokio::sync::Mutex::new(Some(rx))),
         }
     }
@@ -342,6 +345,19 @@ impl PipeListener {
                 .store(false, std::sync::atomic::Ordering::Release);
             return Err(to_io(status));
         }
+        // 端点注册成功后才把 accept 队列登记进路由表（WsrOpen → weasel_rpc_on_open 查它）。
+        // 竞争监听器 bind 失败（1740）不会走到这里，也就不会覆盖既有监听器的表项。
+        acceptors()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                self.endpoint.clone(),
+                Acceptor {
+                    owner: self.acceptor_id,
+                    tx: self.accept_tx.clone(),
+                    allowed_sids: self.allowed_sids.clone(),
+                },
+            );
         Ok(())
     }
 
@@ -366,10 +382,16 @@ impl PipeListener {
 
 impl Drop for PipeListener {
     fn drop(&mut self) {
-        acceptors()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.endpoint);
+        // 只删属于自己的表项：同名竞争监听器（bind 失败、从未登记）的 Drop 不能把成功
+        // 监听者的表项删掉（原实现无条件 remove 会让既有监听器的 accept 永远挂起 / 得到
+        // "listener dropped"——CI 的 refuses_preexisting_listener 测试实测）。
+        let mut map = acceptors().lock().unwrap_or_else(|p| p.into_inner());
+        if map
+            .get(&self.endpoint)
+            .is_some_and(|acceptor| acceptor.owner == self.acceptor_id)
+        {
+            map.remove(&self.endpoint);
+        }
         // TODO(RPC-GAP: multi-endpoint-teardown): 同进程多端点时，weasel_rpc_stop_listening
         // 是进程级注销；单端点 Drop 不能安全地只停本端点（微软无端点粒度注销）。故这里不调用，
         // 交给进程退出回收。对 weasel-rs 每进程仅一个服务端监听器的实际拓扑无影响。
@@ -615,12 +637,18 @@ fn reader_thread(binding: u64, conn_notify: u64, tx: tokio::sync::mpsc::Sender<V
         let st = unsafe {
             ffi::weasel_rpc_receive(binding, conn_notify, buf.as_mut_ptr(), &mut len, &mut eof)
         };
-        if st != 0 || eof != 0 {
+        if st != 0 {
             break;
         }
+        // 先交付本轮读到的字节，再响应 EOF：WsrReceive 可能在同一次返回里既给出仍残留在
+        // 队列里的数据又置 closed=1（对端写完响应后立刻断开，如 Shutdown 应答）。若因 eof
+        // 先丢掉数据，客户端会得到 Disconnected 而不是那条已发出的响应（CI 实测）。
         let n = len as usize;
         if n > 0 && tx.blocking_send(buf[..n].to_vec()).is_err() {
             break; // 接收端已释放
+        }
+        if eof != 0 {
+            break;
         }
     }
     // drop(tx)：读侧得到 EOF。

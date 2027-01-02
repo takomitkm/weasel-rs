@@ -182,13 +182,25 @@ fn concurrent_queries_and_role_restrictions() {
         .unwrap();
     });
     drop(service);
-    // Drop closes the listener and releases first-instance ownership.
-    let _replacement = SettingsService::start_on(
+    // ncalrpc 的端点在进程内注册后无法注销（RPC-GAP: multi-endpoint-teardown——微软没有
+    // 端点粒度注销 API，weasel_rpc_stop_listening 只有进程级）。原 np 的「Drop 关闭监听器
+    // 并释放管道名，可立即重绑」在 ncalrpc 上不成立：同进程重绑同一端点得到 1740。
+    let replacement = SettingsService::start_on(
         pipe,
         Settings::new(serde_json::json!({"theme":"eleven"})),
         paths,
-    )
-    .unwrap();
+    );
+    let error = match replacement {
+        Ok(_) => panic!("ncalrpc endpoint stays registered for the process lifetime"),
+        Err(error) => error,
+    };
+    let duplicate = error
+        .downcast_ref::<RpcError>()
+        .is_some_and(|error| matches!(error, RpcError::Io(io) if io.raw_os_error() == Some(1740)));
+    assert!(
+        duplicate,
+        "expected RPC_S_DUPLICATE_ENDPOINT(1740), got: {error}"
+    );
 }
 
 #[test]
