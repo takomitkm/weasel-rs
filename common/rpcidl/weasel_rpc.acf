@@ -1,8 +1,9 @@
 /* weasel_rpc.acf -- 与 weasel_rpc.idl 同名，build.rs 显式以 /acf 传入。
  *
  * 作用：把 WclReceive 声明为异步（[async]）。按 MS「Declaring Asynchronous Functions」：
- *   ACF 里只写 `interface X { [async] Op(); }`——**不重复 [uuid]/[version]**（那是 IDL 的），
- *   且用空括号 `Op()`。MIDL 据此给客户端存根自动加一个 RPC_ASYNC_STATE* 首参，
+ *   ACF 里只写 `interface X { [async] Op; }`——**不重复 [uuid]/[version]**（那是 IDL 的）；
+ *   本机 MIDL 8.01 要求操作名后**不带括号**（带 `()` 会报 "expecting an identifier near ';'"）。
+ *   MIDL 据此给客户端存根自动加一个 RPC_ASYNC_STATE* 首参，
  *   对线格式无影响（wire 不变），异步客户端仍连同步服务端（weasel_rpc_srv.idl 无 async）。
  * 目的：让连接线程的长轮询 Receive 不阻塞同一 binding 上的同步 Send，实现单 binding 全双工，
  *   绕开「binding 非线程安全」与「context handle 只认其 Open 的 binding」两条硬约束。
@@ -10,5 +11,5 @@
  */
 interface WeaselRpc
 {
-    [ async ] WclReceive();
+    [ async ] WclReceive;
 };
