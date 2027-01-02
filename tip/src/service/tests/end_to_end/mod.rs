@@ -453,9 +453,7 @@ fn a_key_handled_by_the_engine_does_not_reach_the_host() {
     desk.type_keys("ni");
     desk.wait_for_text(0, "ni");
     desk.press(F4);
-    desk.wait_for("处理完 F4", || {
-        desk.idle()
-    });
+    desk.wait_for("处理完 F4", || desk.idle());
     assert_eq!(desk.text(0), "ni");
     assert!(desk.is_composing());
 }
@@ -687,9 +685,7 @@ fn a_replayed_key_never_becomes_a_shortcut() {
     system::hold(Some(VK_MENU));
     desk.store().set_editing(Editing::Allowed);
     desk.wait_for_text(0, "NI");
-    desk.wait_for("处理完 Enter", || {
-        desk.idle()
-    });
+    desk.wait_for("处理完 Enter", || desk.idle());
     system::hold(None);
     desk.type_keys("a ");
     desk.wait_for_text(0, "NIA");
@@ -912,9 +908,7 @@ fn a_field_turning_into_a_password_field_while_composing_is_noticed_by_the_next_
         let desk = Desk::new();
         desk.type_keys("ni");
         desk.wait_for_text(0, "ni");
-        desk.wait_for("处理完按键", || {
-            desk.idle()
-        });
+        desk.wait_for("处理完按键", || desk.idle());
         let before = desk.server.keys();
         desk.store().set_password(true);
         desk.store().move_caret(1);
@@ -933,9 +927,7 @@ fn a_password_scope_set_without_moving_the_caret_is_noticed_by_the_next_key() {
     let desk = Desk::new();
     desk.type_keys("ni");
     desk.wait_for_text(0, "ni");
-    desk.wait_for("处理完按键", || {
-        desk.server.keys() == 4 && desk.idle()
-    });
+    desk.wait_for("处理完按键", || desk.server.keys() == 4 && desk.idle());
     desk.store().turn_into_password();
     assert!(!desk.key_down_callback(b'X'.into(), true));
     desk.wait_for("结束组字", || !desk.is_composing());
@@ -949,9 +941,7 @@ fn a_changed_scope_that_cannot_be_read_keeps_keys_with_the_host() {
     desk.store().set_private(true);
     desk.type_keys("n");
     desk.wait_for_text(0, "n");
-    desk.wait_for("处理完按键", || {
-        desk.server.keys() == 2 && desk.idle()
-    });
+    desk.wait_for("处理完按键", || desk.server.keys() == 2 && desk.idle());
     let state = desk.service.focused_state().unwrap().unwrap();
     assert!(state.secure_field_known.load(Ordering::Acquire));
     desk.store().turn_into_password();
@@ -969,9 +959,7 @@ fn a_field_turning_into_a_password_field_while_a_key_is_checked_keeps_the_key() 
     desk.store().set_private(true);
     desk.type_keys("n");
     desk.wait_for_text(0, "n");
-    desk.wait_for("处理完按键", || {
-        desk.server.keys() == 2 && desk.idle()
-    });
+    desk.wait_for("处理完按键", || desk.server.keys() == 2 && desk.idle());
     let state = desk.service.focused_state().unwrap().unwrap();
     assert!(!state.is_secure_field_stale());
     let is_changed = Rc::new(Cell::new(false));
@@ -1105,9 +1093,7 @@ fn a_key_eaten_in_the_test_is_still_eaten_when_the_host_refuses_reads() {
     let desk = Desk::new();
     desk.type_keys("ni");
     desk.wait_for_text(0, "ni");
-    desk.wait_for("处理完按键", || {
-        desk.idle()
-    });
+    desk.wait_for("处理完按键", || desk.idle());
     assert!(desk.key_down_callback(SPACE, true));
     assert_eq!(desk.text(0), "NI");
     desk.store().set_editing(Editing::Refused);
@@ -1777,9 +1763,7 @@ fn enter_is_eaten_when_the_text_is_dropped_while_it_is_checked() {
         assert!(is_reentered.get());
         desk.key_event(ENTER, true, 0);
         desk.store().set_editing(Editing::Allowed);
-        desk.wait_for("处理完输出", || {
-            desk.idle()
-        });
+        desk.wait_for("处理完输出", || desk.idle());
         // 拦下的 Enter 之后也不能补发
         assert!(!desk.text(0).contains('\n'));
         desk.press(ENTER);
@@ -1793,9 +1777,7 @@ fn a_letter_survives_giving_up_while_it_is_checked() {
         let desk = Rc::new(Desk::new());
         desk.type_keys("n");
         desk.wait_for_text(0, "n");
-        desk.wait_for("处理完按键", || {
-            desk.idle()
-        });
+        desk.wait_for("处理完按键", || desk.idle());
         desk.server.set_hangs(true);
         desk.key_event(b'I'.into(), false, 0);
         std::thread::sleep(GIVE_UP);
@@ -1831,9 +1813,7 @@ fn a_key_for_another_field_is_not_taken_by_the_previous_composition() {
     let mut desk = Desk::new();
     desk.type_keys("n");
     desk.wait_for_text(0, "n");
-    desk.wait_for("处理完按键", || {
-        desk.idle()
-    });
+    desk.wait_for("处理完按键", || desk.idle());
     desk.server.set_hangs(true);
     desk.key_event(b'I'.into(), false, 0);
     std::thread::sleep(GIVE_UP);
@@ -1933,9 +1913,7 @@ fn a_key_moving_the_focus_in_the_test_is_processed_once() {
         let mut desk = Desk::new();
         desk.type_keys("ni");
         desk.wait_for_text(0, "ni");
-        desk.wait_for("处理完按键", || {
-            desk.idle()
-        });
+        desk.wait_for("处理完按键", || desk.idle());
         let keys = desk.server.keys();
         desk.store().on_next_selection({
             let events: ITfThreadMgrEventSink = desk.service.to_interface();
