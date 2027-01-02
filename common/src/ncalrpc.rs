@@ -187,6 +187,7 @@ pub extern "C" fn weasel_rpc_on_open(
             .remove(&conn_id);
         return 0;
     }
+    eprintln!("[weasel-rpc] on_open queued endpoint={name:?} conn_id={conn_id}");
     1
 }
 

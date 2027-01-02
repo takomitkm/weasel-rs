@@ -38,16 +38,22 @@ async fn spawn_listener(
     let accepts = Arc::new(AtomicUsize::new(0));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let counter = accepts.clone();
+    let task_name = listener.name().to_owned();
     tokio::spawn(async move {
+        eprintln!("[probe] accept-task started for {task_name}");
         loop {
             match listener.accept().await {
                 Ok(stream) => {
                     counter.fetch_add(1, Ordering::SeqCst);
+                    eprintln!("[probe] accepted #{task_name}");
                     if tx.send(stream).is_err() {
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(error) => {
+                    eprintln!("[probe] accept err for {task_name}: {error}");
+                    break;
+                }
             }
         }
     });
