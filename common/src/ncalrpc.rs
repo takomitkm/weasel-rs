@@ -84,10 +84,15 @@ mod ffi {
             open_status_out: *mut c_ulong,
         ) -> c_int;
         /// 关闭一个 context handle（每条连接对 data / notify 各调用一次）。
-        pub fn weasel_rpc_close(conn: c_ulonglong) -> c_int;
-        pub fn weasel_rpc_send(conn_data: c_ulonglong, data: *const c_uchar, len: c_ulong)
-        -> c_int;
+        pub fn weasel_rpc_close(binding: c_ulonglong, conn: c_ulonglong) -> c_int;
+        pub fn weasel_rpc_send(
+            binding: c_ulonglong,
+            conn_data: c_ulonglong,
+            data: *const c_uchar,
+            len: c_ulong,
+        ) -> c_int;
         pub fn weasel_rpc_receive(
+            binding: c_ulonglong,
             conn_notify: c_ulonglong,
             data: *mut c_uchar,
             inout_len: *mut c_ulong,
@@ -376,8 +381,12 @@ impl Drop for PipeListener {
 /// - 服务端：`conn_id` 是可验证令牌（非裸指针），写走本地 push，读从 C 回调灌入的入站通道取。
 pub struct RpcStream {
     is_server: bool,
+    /// 客户端 RPC 绑定句柄（每个 context-handle 过程都要显式传它）；服务端为 0。
+    binding: u64,
     /// 客户端数据向 context handle（Send/Close）；服务端为 0。
     conn_data: u64,
+    /// 客户端通知向 context handle（Receive/Close），由 Drop 统一关闭；服务端为 0。
+    conn_notify: u64,
     /// 服务端 conn 令牌（push/close_conn/client_pid/executable 用）；客户端为 0。
     conn_id: u64,
     /// 客户端 reader 线程句柄；服务端为 None。线程负责关闭 conn_notify 与释放绑定。
@@ -423,7 +432,9 @@ impl RpcStream {
             unsafe { ffi::weasel_rpc_free_binding(binding) };
             return Err(to_io(open_status as i32));
         }
-        // reader 线程：阻塞在 WclReceive（服务端最多 1 s 切片），灌入通道；退出时清理 notify + 绑定。
+        // reader 线程：阻塞在 WclReceive（服务端最多 1 s 切片），灌入通道。
+        // 不再在 reader 里关闭句柄/释放绑定——那会与 Drop 的关闭竞争；统一由 Drop 收尾，
+        // 保证 binding 存活到所有 send/close 完成。
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let close_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader_flag = close_signal.clone();
@@ -437,9 +448,15 @@ impl RpcStream {
                     }
                     let mut len = buf.len() as u32;
                     let mut eof = 0u32;
-                    // SAFETY: buf 在调用期间有效；conn_notify 为本连接有效句柄。
+                    // SAFETY: buf 在调用期间有效；binding/conn_notify 由 Drop 保证存活到 join 之后。
                     let status = unsafe {
-                        ffi::weasel_rpc_receive(conn_notify, buf.as_mut_ptr(), &mut len, &mut eof)
+                        ffi::weasel_rpc_receive(
+                            binding,
+                            conn_notify,
+                            buf.as_mut_ptr(),
+                            &mut len,
+                            &mut eof,
+                        )
                     };
                     if status != 0 || eof != 0 {
                         break; // 传输失败 / 连接结束
@@ -451,14 +468,13 @@ impl RpcStream {
                         break; // 接收端已释放
                     }
                 }
-                // reader 独占清理：关闭通知向句柄，再释放绑定。
-                unsafe { ffi::weasel_rpc_close(conn_notify) };
-                unsafe { ffi::weasel_rpc_free_binding(binding) };
             });
         match spawn {
             Ok(handle) => Ok(Self {
                 is_server: false,
+                binding,
                 conn_data,
+                conn_notify,
                 conn_id: 0,
                 reader: Some(handle),
                 close_signal: Some(close_signal),
@@ -468,8 +484,8 @@ impl RpcStream {
             }),
             Err(error) => {
                 // 线程起不来：主线程负责关闭全部句柄与绑定。
-                unsafe { ffi::weasel_rpc_close(conn_data) };
-                unsafe { ffi::weasel_rpc_close(conn_notify) };
+                unsafe { ffi::weasel_rpc_close(binding, conn_data) };
+                unsafe { ffi::weasel_rpc_close(binding, conn_notify) };
                 unsafe { ffi::weasel_rpc_free_binding(binding) };
                 Err(io::Error::new(
                     error.kind(),
@@ -485,7 +501,9 @@ impl RpcStream {
     fn from_server_conn(conn_id: u64, inbound: tokio::sync::mpsc::Receiver<Vec<u8>>) -> Self {
         Self {
             is_server: true,
+            binding: 0,
             conn_data: 0,
+            conn_notify: 0,
             conn_id,
             reader: None,
             close_signal: None,
@@ -595,8 +613,10 @@ impl AsyncWrite for RpcStream {
             unsafe { ffi::weasel_rpc_push(self.conn_id, buf.as_ptr(), buf.len() as u32) }
         } else {
             // 客户端写：调用 WclSend 存根（数据向句柄），把帧送进服务端 manager。
-            // SAFETY: conn_data 有效；buf 在调用期间有效。
-            unsafe { ffi::weasel_rpc_send(self.conn_data, buf.as_ptr(), buf.len() as u32) }
+            // SAFETY: conn_data/binding 有效；buf 在调用期间有效。
+            unsafe {
+                ffi::weasel_rpc_send(self.binding, self.conn_data, buf.as_ptr(), buf.len() as u32)
+            }
         };
         if status != 0 {
             return std::task::Poll::Ready(Err(to_io(status)));
@@ -630,17 +650,19 @@ impl Drop for RpcStream {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&self.conn_id);
         } else {
-            // 客户端：置关闭信号让 reader 线程尽快退出，然后关闭数据向句柄。
-            // conn_notify 与绑定由 reader 线程在其 receive 返回后关闭，避免与进行中的
-            // WclReceive 并发操作同一句柄（context handle 非线程安全）。
+            // 客户端：先置关闭信号让 reader 退出，再关闭两个句柄、最后释放绑定。
+            // binding 必须存活到 reader 完全退出（其 receive 用它），故 close(data) 后先 join。
             if let Some(flag) = &self.close_signal {
                 flag.store(true, std::sync::atomic::Ordering::Release);
             }
-            unsafe { ffi::weasel_rpc_close(self.conn_data) };
+            unsafe { ffi::weasel_rpc_close(self.binding, self.conn_data) };
             // 有界等待 reader 退出（≤ 一个 1 s 轮询切片 + 收尾）。不强杀线程。
             if let Some(reader) = self.reader.take() {
                 let _ = reader.join();
             }
+            // reader 已停，安全关闭通知向句柄并释放绑定。
+            unsafe { ffi::weasel_rpc_close(self.binding, self.conn_notify) };
+            unsafe { ffi::weasel_rpc_free_binding(self.binding) };
         }
     }
 }

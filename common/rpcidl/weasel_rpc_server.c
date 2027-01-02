@@ -343,9 +343,10 @@ void __RPC_USER PWEASEL_CONN_rundown(PWEASEL_CONN h) {
     }
 }
 
-void WsrClose(PWEASEL_CONN_REF pConn) { handle_close(pConn); }
+void WsrClose(handle_t hBinding, PWEASEL_CONN_REF pConn) { (void)hBinding; handle_close(pConn); }
 
-void WsrSend(PWEASEL_CONN pConn, unsigned long cb, unsigned char buf[]) {
+void WsrSend(handle_t hBinding, PWEASEL_CONN pConn, unsigned long cb, unsigned char buf[]) {
+    (void)hBinding;
     WeaselHandle * h = (WeaselHandle *)pConn;
     WeaselServerConn * c = h ? h->conn : NULL;
     /* 边界越界交给 /robust 的 NDR；这里只做防御性判空。数据帧交给 Rust 服务端入站通道。 */
@@ -355,8 +356,9 @@ void WsrSend(PWEASEL_CONN pConn, unsigned long cb, unsigned char buf[]) {
 /* 长轮询：取走业务线程 push 的字节。closed=1 表示连接已结束（EOF）；否则返回 cb（0 = 1 s 内无数据）。
  * 不用异常表达 EOF（跨版本语义不稳）；同步超时对 ncalrpc 无效故用切片轮询。
  * https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-rpcmgmtsetcomtimeout */
-void WsrReceive(PWEASEL_CONN pConn, unsigned char buf[], unsigned long * pcb,
+void WsrReceive(handle_t hBinding, PWEASEL_CONN pConn, unsigned char buf[], unsigned long * pcb,
                              unsigned long * closed) {
+    (void)hBinding;
     WeaselHandle * h = (WeaselHandle *)pConn;
     WeaselServerConn * c = h ? h->conn : NULL;
     *closed = 0;

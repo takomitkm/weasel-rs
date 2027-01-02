@@ -34,16 +34,19 @@ interface WeaselRpcSrv
         );
 
     void WsrClose(
+        [in] handle_t hBinding,
         [in, out] PWEASEL_CONN_REF pConn
         );
 
     void WsrSend(
+        [in] handle_t hBinding,
         [in] PWEASEL_CONN pConnData,
         [in, range(0, WEASEL_RPC_MAX_FRAME)] unsigned long cb,
         [in, size_is(cb)] unsigned char buf[]
         );
 
     void WsrReceive(
+        [in] handle_t hBinding,
         [in] PWEASEL_CONN pConnNotify,
         [out, size_is(WEASEL_RPC_MAX_FRAME), length_is(*pcb)] unsigned char buf[],
         [in, out] unsigned long * pcb,

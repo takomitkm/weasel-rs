@@ -47,13 +47,18 @@ interface WeaselRpc
         [out] unsigned long * status
         );
 
-    /* 释放一个句柄引用；每条连接对两个句柄各调用一次。 */
+    /* 释放一个句柄引用；每条连接对两个句柄各调用一次。
+     * 每个过程都带显式 handle_t：本接口不声明 [implicit_handle]，若某过程省略
+     * handle_t，MIDL 生成的存根会用未设置的隐式句柄调用 NdrClientCall，服务端得到
+     * RPC_X_SS_IN_NULL_CONTEXT(1775)（CI bench 实测）。 */
     void WclClose(
+        [in] handle_t hBinding,
         [in, out] PWEASEL_CONN_REF pConn
         );
 
     /* 客户端 -> 服务端一帧。 */
     void WclSend(
+        [in] handle_t hBinding,
         [in] PWEASEL_CONN pConnData,
         [in, range(0, WEASEL_RPC_MAX_FRAME)] unsigned long cb,
         [in, size_is(cb)] unsigned char buf[]
@@ -62,6 +67,7 @@ interface WeaselRpc
     /* 长轮询取服务端推送：closed=1 表示连接已结束（EOF）；否则 cb 为可用字节数
      * （0 表示 1 s 内无数据，调用方应继续轮询）。 */
     void WclReceive(
+        [in] handle_t hBinding,
         [in] PWEASEL_CONN pConnNotify,
         [out, size_is(WEASEL_RPC_MAX_FRAME), length_is(*pcb)] unsigned char buf[],
         [in, out] unsigned long * pcb,
