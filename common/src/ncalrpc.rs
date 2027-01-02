@@ -710,3 +710,93 @@ impl Drop for RpcStream {
         }
     }
 }
+
+/// 探针专用（**仅测试**）：暴露最原始的 binding / context handle 操作，
+/// 让测试自己安排线程与计时，验证「同一个 binding + 两个不同的 context handle，
+/// 两个 OS 线程各跑一个同步调用」能否并发。生产路径一律不走这里。
+///
+/// 要验证的硬约束（决定要不要上异步）：
+/// 1. WclReceive 挂起期间，另一线程的 WclSend 能否完成；
+/// 2. 服务端能否同时执行这两个调用；
+/// 3. 是否仍只有一个服务端连接（无额外 accept）。
+pub mod probe {
+    use super::{ffi, to_utf16};
+    use std::io;
+
+    /// 一次 WclOpen 的结果：一条逻辑连接、一个服务端 RpcConnection、两个不同句柄。
+    pub struct Handles {
+        pub binding: u64,
+        pub conn_data: u64,
+        pub conn_notify: u64,
+    }
+
+    /// 只调用一次 `WclOpen`：建立绑定并取得 conn_data / conn_notify。
+    pub fn open(endpoint: &str) -> io::Result<Handles> {
+        let mut binding = 0u64;
+        let ep = to_utf16(endpoint);
+        // SAFETY: ep 在调用期间有效。
+        let status = unsafe { ffi::weasel_rpc_bind(ep.as_ptr(), &mut binding) };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        let mut conn_data = 0u64;
+        let mut conn_notify = 0u64;
+        let mut server_pid = 0u32;
+        let mut open_status = 0u32;
+        // SAFETY: binding 为刚创建的有效句柄。
+        let status = unsafe {
+            ffi::weasel_rpc_open(
+                binding,
+                ep.as_ptr(),
+                &mut conn_data,
+                &mut conn_notify,
+                &mut server_pid,
+                &mut open_status,
+            )
+        };
+        if status != 0 {
+            unsafe { ffi::weasel_rpc_free_binding(binding) };
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        if open_status != 0 {
+            unsafe { ffi::weasel_rpc_free_binding(binding) };
+            return Err(io::Error::from_raw_os_error(open_status as i32));
+        }
+        Ok(Handles {
+            binding,
+            conn_data,
+            conn_notify,
+        })
+    }
+
+    /// 同步 WclSend：返回 RPC 状态（0 成功）。
+    pub fn send(binding: u64, conn: u64, bytes: &[u8]) -> i32 {
+        // SAFETY: binding/conn 由测试持有且未关闭；bytes 在调用期间有效。
+        unsafe { ffi::weasel_rpc_send(binding, conn, bytes.as_ptr(), bytes.len() as u32) }
+    }
+
+    /// 同步 WclReceive：返回 (RPC 状态, 收到字节数, eof, 数据)。
+    pub fn receive(binding: u64, conn: u64) -> (i32, u32, u32, Vec<u8>) {
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut len = buf.len() as u32;
+        let mut eof = 0u32;
+        // SAFETY: binding/conn 由测试持有且未关闭；buf 在调用期间有效。
+        let status =
+            unsafe { ffi::weasel_rpc_receive(binding, conn, buf.as_mut_ptr(), &mut len, &mut eof) };
+        let n = if status == 0 { len as usize } else { 0 };
+        buf.truncate(n);
+        (status, len, eof, buf)
+    }
+
+    /// 同步 WclClose 一个 context handle。
+    pub fn close(binding: u64, conn: u64) -> i32 {
+        // SAFETY: binding 有效；conn 为未关闭的句柄值。
+        unsafe { ffi::weasel_rpc_close(binding, conn) }
+    }
+
+    /// 释放绑定句柄。
+    pub fn free_binding(binding: u64) {
+        // SAFETY: 所有句柄已关闭后释放。
+        unsafe { ffi::weasel_rpc_free_binding(binding) };
+    }
+}

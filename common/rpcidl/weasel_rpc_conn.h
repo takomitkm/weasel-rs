@@ -22,7 +22,7 @@
 /* 最简轮询方案：服务端 WsrReceive 每次最多阻塞这个切片等「服务端→客户端」数据。
  * 调小 → 客户端连接线程能更快回头排空写队列（写延迟更低），代价是更频繁唤醒。
  * 先取 1ms 拿一组可对比的数字（原为 1000ms 的 1s 切片）。 */
-#define WEASEL_RPC_POLL_MS       1UL
+#define WEASEL_RPC_POLL_MS       1000UL
 
 typedef struct WeaselServerConn {
     CRITICAL_SECTION lock;

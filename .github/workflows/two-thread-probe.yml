@@ -1,0 +1,35 @@
+name: Two-thread sync probe
+
+# 只跑探针测试，判断「单 binding + 两个 context handle + 两个 OS 线程同步调用」是否可行。
+# 服务端切片在本分支恢复为 1000ms（长挂起窗口），因此不能跑全量 workspace 测试。
+on:
+  push:
+    branches:
+      - probe/two-thread-sync
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare build environment
+        run: ./scripts/prepare-ci.ps1 -Architecture x64
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: 'false'
+
+      - name: Run two-thread sync probe (nocapture: full timeline)
+        run: cargo test -p weasel-common --locked --test rpc_two_thread_probe -- --nocapture
