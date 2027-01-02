@@ -379,10 +379,9 @@ impl Drop for PipeListener {
 /// 已建立的 ncalrpc 字节流，实现 AsyncRead + AsyncWrite，供 data_frame 使用。
 ///
 /// 同一类型承载两端角色：
-/// - 客户端：一个专属连接线程独占 `binding`/`conn_data`/`conn_notify`（binding 非线程安全、
-///   context handle 只在其 Open 的 binding 上有效，故 Send/Receive 必须同线程）。
-///   线程循环：排空写命令（同步 Send）→ 同步 Receive（服务端 ≤ 切片）→ 把收到的字节交给
-///   tokio 侧。**最简方案**：Receive 会阻塞至多一个切片，写要等这次 Receive 返回才能发出。
+/// - 客户端：两条 OS 线程共享 `binding`（WclReceive 挂起时另一线程 WclSend/WclClose 可完成，
+///   已由两线程探针 CI 实证）。reader 线程独占 `conn_notify` 做同步长轮询 Receive，把收到的
+///   字节交给 tokio 侧；writer 线程独占 `conn_data`，阻塞等命令做同步 Send。
 /// - 服务端：`conn_id` 是可验证令牌（非裸指针），写走本地 push，读从 C 回调灌入的入站通道取。
 pub struct RpcStream {
     is_server: bool,
@@ -395,17 +394,24 @@ pub struct RpcStream {
     pending: Vec<u8>,
 }
 
-/// 交给客户端连接线程的命令。
+/// 交给客户端 writer 线程的命令。
 enum ConnCmd {
     Write(Vec<u8>),
     Close,
 }
 
-/// 客户端连接线程句柄：命令通道；Drop 发 Close 并 join 线程。
-/// 线程负责关闭两个句柄并释放绑定。
+/// 客户端连接的两条 OS 线程：reader 独占 conn_notify 做长轮询 Receive，
+/// writer 独占 conn_data 做同步 Send。二者共享同一 binding。
+/// 2027-01-02 两线程探针 CI 实证：同一 binding 上 WclReceive 挂起时另一线程的
+/// WclSend / WclClose 都能完成，服务端两个调用并发执行，仍只有一条服务端连接。
+/// Drop 发 Close → writer 关 conn_data（服务端 conn_release 置 closed 唤醒挂起的
+/// WsrReceive）→ reader 得到 EOF 退出 → join 两线程 → 关 conn_notify、释放 binding。
 struct ConnHandle {
-    thread: Option<std::thread::JoinHandle<()>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    writer: Option<std::thread::JoinHandle<()>>,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<ConnCmd>,
+    binding: u64,
+    conn_notify: u64,
 }
 
 impl RpcStream {
@@ -442,38 +448,59 @@ impl RpcStream {
             unsafe { ffi::weasel_rpc_free_binding(binding) };
             return Err(to_io(open_status as i32));
         }
-        // 客户端：单一连接线程独占 binding/conn_data/conn_notify（binding 非线程安全、context
-        // handle 只认其 Open 的 binding）。最简方案：同步 Send + 同步 Receive（服务端短切片）。
+        // 客户端：两条 OS 线程共享同一 binding（探针 CI 实证并发安全）：
+        // - reader 线程：独占 conn_notify 做同步 WclReceive 长轮询（服务端切片）；
+        // - writer 线程：独占 conn_data，阻塞等命令做同步 WclSend。
+        // 这样 Receive 挂起期间按键 Send 不再被队头阻塞（单线程轮询方案的固有延迟）。
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<ConnCmd>();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let spawn = std::thread::Builder::new()
-            .name("weasel-ncalrpc-conn".into())
-            .spawn(move || {
-                connection_thread(binding, conn_data, conn_notify, cmd_rx, tx);
-            });
-        match spawn {
-            Ok(handle) => Ok(Self {
-                is_server: false,
-                conn_id: 0,
-                conn: Some(ConnHandle {
-                    thread: Some(handle),
-                    cmd_tx,
-                }),
-                server_pid,
-                rx: Some(rx),
-                pending: Vec::new(),
-            }),
+        let writer = match std::thread::Builder::new()
+            .name("weasel-ncalrpc-tx".into())
+            .spawn(move || writer_thread(binding, conn_data, cmd_rx))
+        {
+            Ok(handle) => handle,
             Err(error) => {
                 // 线程起不来：主线程负责关闭句柄、释放绑定。
                 unsafe { ffi::weasel_rpc_close(binding, conn_data) };
                 unsafe { ffi::weasel_rpc_close(binding, conn_notify) };
                 unsafe { ffi::weasel_rpc_free_binding(binding) };
-                Err(io::Error::new(
+                return Err(io::Error::new(
                     error.kind(),
-                    "failed to spawn ncalrpc connection thread",
-                ))
+                    "failed to spawn ncalrpc writer thread",
+                ));
             }
-        }
+        };
+        let reader = match std::thread::Builder::new()
+            .name("weasel-ncalrpc-rx".into())
+            .spawn(move || reader_thread(binding, conn_notify, tx))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                // writer 已起：发 Close 让它关 conn_data 退出并 join，再收尾。
+                let _ = cmd_tx.send(ConnCmd::Close);
+                let _ = writer.join();
+                unsafe { ffi::weasel_rpc_close(binding, conn_notify) };
+                unsafe { ffi::weasel_rpc_free_binding(binding) };
+                return Err(io::Error::new(
+                    error.kind(),
+                    "failed to spawn ncalrpc reader thread",
+                ));
+            }
+        };
+        Ok(Self {
+            is_server: false,
+            conn_id: 0,
+            conn: Some(ConnHandle {
+                reader: Some(reader),
+                writer: Some(writer),
+                cmd_tx,
+                binding,
+                conn_notify,
+            }),
+            server_pid,
+            rx: Some(rx),
+            pending: Vec::new(),
+        })
     }
 
     /// 服务端：由 accept 得到的 conn_id + 入站接收端构造。
@@ -550,50 +577,41 @@ impl RpcStream {
     }
 }
 
-/// 客户端连接线程：独占 binding/conn_data/conn_notify（binding 非线程安全、context handle
-/// 只在其 Open 的 binding 上有效 → Send/Receive 必须同线程）。
-///
-/// **最简方案（先拿数字）**：循环里先排空写命令（同步 Send），再做一次同步 Receive
-/// （服务端最长阻塞 `WEASEL_RPC_POLL_MS` 切片）。Receive 阻塞期间到达的写要等这次 Receive
-/// 返回才能发 —— 这是轮询方案的固有延迟。等确认 ncalrpc 有收益再考虑异步。
-fn connection_thread(
+/// 客户端写线程：阻塞等命令，独占 conn_data 做同步 `WclSend`。
+/// 收到 Close 或发送失败即退出；退出前关闭 conn_data —— 服务端 `conn_release` 会
+/// 置 closed 并唤醒 reader 线程挂起的 `WsrReceive`（reader 因而得到 EOF 退出）。
+fn writer_thread(
     binding: u64,
     conn_data: u64,
-    conn_notify: u64,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ConnCmd>,
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
 ) {
+    while let Some(cmd) = cmd_rx.blocking_recv() {
+        match cmd {
+            ConnCmd::Write(bytes) => {
+                // SAFETY: writer 独占 conn_data；bytes 在调用期间有效。
+                let status = unsafe {
+                    ffi::weasel_rpc_send(binding, conn_data, bytes.as_ptr(), bytes.len() as u32)
+                };
+                if status != 0 {
+                    break; // 连接已断（对端关闭/进程退出）
+                }
+            }
+            ConnCmd::Close => break,
+        }
+    }
+    // 关 conn_data：服务端 conn_release → closed=1 → reader 的 pending Receive 返回 EOF。
+    unsafe { ffi::weasel_rpc_close(binding, conn_data) };
+}
+
+/// 客户端读线程：独占 conn_notify 做同步 `WclReceive` 长轮询（服务端切片）。
+/// 收到数据交给 tokio 侧（blocking_send）；EOF / 出错时退出并 drop(tx) 让读侧看到 EOF。
+fn reader_thread(binding: u64, conn_notify: u64, tx: tokio::sync::mpsc::Sender<Vec<u8>>) {
     const MAX_FRAME: usize = 1024 * 1024; // 与 weasel_rpc.idl 的 WEASEL_RPC_MAX_FRAME 一致
     let mut buf = vec![0u8; MAX_FRAME];
     loop {
-        // 1) 排空写命令（同步 Send）。
-        let mut close = false;
-        loop {
-            match cmd_rx.try_recv() {
-                Ok(ConnCmd::Write(bytes)) => {
-                    // SAFETY: 单线程独占 binding/conn_data；bytes 在调用期间有效。
-                    let s = unsafe {
-                        ffi::weasel_rpc_send(binding, conn_data, bytes.as_ptr(), bytes.len() as u32)
-                    };
-                    if s != 0 {
-                        close = true;
-                        break;
-                    }
-                }
-                Ok(ConnCmd::Close) => {
-                    close = true;
-                    break;
-                }
-                Err(_) => break,
-            }
-        }
-        if close {
-            break;
-        }
-        // 2) 同步 Receive：最长阻塞一个服务端切片；无数据时 len==0，继续下一轮。
         let mut len = MAX_FRAME as u32;
         let mut eof = 0u32;
-        // SAFETY: 单线程独占 binding/conn_notify；buf 在调用期间有效。
+        // SAFETY: reader 独占 conn_notify；buf 在调用期间有效。
         let st = unsafe {
             ffi::weasel_rpc_receive(binding, conn_notify, buf.as_mut_ptr(), &mut len, &mut eof)
         };
@@ -605,11 +623,7 @@ fn connection_thread(
             break; // 接收端已释放
         }
     }
-    // 收尾：关闭两个句柄、释放绑定；drop(tx) 让读侧得到 EOF。
-    unsafe { ffi::weasel_rpc_close(binding, conn_data) };
-    unsafe { ffi::weasel_rpc_close(binding, conn_notify) };
-    unsafe { ffi::weasel_rpc_free_binding(binding) };
-    drop(tx);
+    // drop(tx)：读侧得到 EOF。
 }
 
 impl AsyncRead for RpcStream {
@@ -651,8 +665,8 @@ impl AsyncWrite for RpcStream {
             // SAFETY: conn_id 为经表校验的令牌。
             unsafe { ffi::weasel_rpc_push(self.conn_id, buf.as_ptr(), buf.len() as u32) }
         } else {
-            // 客户端写：不在 tokio 线程直接调 WclSend（binding 由连接线程独占）——把帧交给
-            // 连接线程，由它在下一次循环排空时同步发出。
+            // 客户端写：不在 tokio 线程直接调 WclSend——把帧交给 writer 线程同步发出
+            // （tokio 线程不被同步 RPC 阻塞；Receive 由 reader 线程长轮询并行等待）。
             match self.conn.as_ref() {
                 Some(h) => {
                     if h.cmd_tx.send(ConnCmd::Write(buf.to_vec())).is_err() {
@@ -703,11 +717,20 @@ impl Drop for RpcStream {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&self.conn_id);
         } else if let Some(mut h) = self.conn.take() {
-            // 客户端：命令连接线程退出（Close），join 之；线程负责关闭句柄/释放绑定。
+            // 先丢弃入站接收端：reader 线程若正卡在 blocking_send（通道满、消费端已随
+            // RpcStream 消失），关闭通道让它立刻拿到 Err 退出，join 才不会死锁。
+            self.rx.take();
+            // 客户端：Close → writer 关 conn_data 唤醒 reader 的 pending Receive → 两线程退出
+            // → join 之后才关 conn_notify、释放 binding（不在线程还在用时释放）。
             let _ = h.cmd_tx.send(ConnCmd::Close);
-            if let Some(thread) = h.thread.take() {
-                let _ = thread.join();
+            if let Some(writer) = h.writer.take() {
+                let _ = writer.join();
             }
+            if let Some(reader) = h.reader.take() {
+                let _ = reader.join();
+            }
+            unsafe { ffi::weasel_rpc_close(h.binding, h.conn_notify) };
+            unsafe { ffi::weasel_rpc_free_binding(h.binding) };
         }
     }
 }

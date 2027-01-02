@@ -19,10 +19,12 @@
 #include <stdlib.h>
 
 #define WEASEL_RPC_INIT_CAPACITY 65536UL
-/* 最简轮询方案：服务端 WsrReceive 每次最多阻塞这个切片等「服务端→客户端」数据。
- * 调小 → 客户端连接线程能更快回头排空写队列（写延迟更低），代价是更频繁唤醒。
- * 先取 1ms 拿一组可对比的数字（原为 1000ms 的 1s 切片）。 */
-#define WEASEL_RPC_POLL_MS       1UL
+/* 服务端 WsrReceive 每次最多阻塞这个切片等「服务端→客户端」数据。
+ * 客户端改为双线程（reader 长轮询 Receive / writer 单独 Send）后，写不再等 Receive
+ * 返回，切片只需当「最长空等」：有新数据或关闭时 weasel_rpc_push / weasel_rpc_close_conn
+ * 会 WakeConditionVariable 立即唤醒，长切片不会增加时延，只减少空转唤醒
+ * （单线程轮询方案时这里是 1ms）。 */
+#define WEASEL_RPC_POLL_MS       1000UL
 
 typedef struct WeaselServerConn {
     CRITICAL_SECTION lock;
