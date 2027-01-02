@@ -1,21 +1,14 @@
-/* weasel_rpc.acf -- 与 weasel_rpc.idl 同名，MIDL 会自动合并编译。
+/* weasel_rpc.acf -- 与 weasel_rpc.idl 同名，build.rs 显式以 /acf 传入。
  *
- * 作用：把 WclReceive 声明为异步（[async]）。按 MS「Asynchronous RPC」：
- *   - async 在 ACF 里声明，IDL 不改；
- *   - 对线格式无影响（wire protocol 不变），故异步客户端仍与同步服务端
- *     （weasel_rpc_srv.idl，无 async）互通——正是本仓拆两份 IDL 的意义。
- * 目的：让 reader 线程的长轮询 Receive 不阻塞同一连接线程上的同步 Send，
- *   从而在「单一 binding + 单线程」下实现全双工，绕开 binding 非线程安全
- *   与 context handle 只认原 binding 两条约束（MS async 示例明确演示：
- *   异步调用 pending 期间可在同一 binding 上继续同步调用）。
- * 文档：
- *   https://learn.microsoft.com/en-us/windows/win32/rpc/asynchronous-rpc
- *   https://learn.microsoft.com/en-us/windows/win32/rpc/declaring-asynchronous-functions
- *   https://learn.microsoft.com/en-us/windows/win32/rpc/making-the-asynchronous-call
+ * 作用：把 WclReceive 声明为异步（[async]）。按 MS「Declaring Asynchronous Functions」：
+ *   ACF 里只写 `interface X { [async] Op(); }`——**不重复 [uuid]/[version]**（那是 IDL 的），
+ *   且用空括号 `Op()`。MIDL 据此给客户端存根自动加一个 RPC_ASYNC_STATE* 首参，
+ *   对线格式无影响（wire 不变），异步客户端仍连同步服务端（weasel_rpc_srv.idl 无 async）。
+ * 目的：让连接线程的长轮询 Receive 不阻塞同一 binding 上的同步 Send，实现单 binding 全双工，
+ *   绕开「binding 非线程安全」与「context handle 只认其 Open 的 binding」两条硬约束。
+ * 文档：https://learn.microsoft.com/en-us/windows/win32/rpc/declaring-asynchronous-functions
  */
-[ uuid(c6c8cfcd-6314-42dc-8384-5f3ad3b7e0f2), version(1.0) ]
 interface WeaselRpc
 {
-    /* 只有 Receive 走异步：它是唯一会长时间挂起的调用。Send/Close/Ping/QueryServerPid 保持同步。 */
-    [ async ] WclReceive;
+    [ async ] WclReceive();
 };
